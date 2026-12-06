@@ -12,6 +12,7 @@
 //! the BC7 control codes and the dictionaries are constants of the format,
 //! kept in `bcpack-tables.bin` beside this file ([`Tables::builtin`]).
 
+use std::cell::RefCell;
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -285,10 +286,29 @@ pub fn old_bc7_reading() -> bool {
     std::env::var_os("LARP_BCPACK_OLD_BC7").is_some_and(|v| v == "1")
 }
 
+const MAX_RETAINED_RECORDS: usize = 8 << 20;
+
+thread_local! {
+    static RECORDS: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
 /// Unpacks `src` (BC number `bc`, 1 and 3-7) into `dst`, whose length gives
 /// the block count. The stream carries no size: bytes after the last one the
 /// lanes need are ignored, a stream that runs out is an error.
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
+    RECORDS.with(|scratch| {
+        let mut records = scratch.borrow_mut();
+        let res = decode_with(bc, src, dst, tables, &mut records);
+        if records.capacity() > MAX_RETAINED_RECORDS {
+            records.clear();
+            records.shrink_to(MAX_RETAINED_RECORDS);
+        }
+        res
+    })
+}
+
+/// [`decode`] with the lanes' records in `records`, whatever it held before.
+fn decode_with(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables, records: &mut Vec<u8>) -> Result<(), Error> {
     let block = match bc {
         1 | 4 => 8,
         3 | 5 | 6 | 7 => 16,
@@ -307,9 +327,10 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         _ => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
     };
     let stride = widths.len() * per;
-    let mut records = vec![0u8; blocks * stride];
+    records.clear();
+    records.resize(blocks * stride, 0);
     let mut next = src.iter().copied();
-    lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
+    lanes(tables, widths, per, blocks, |_| next.next(), records)?;
     let records = records.chunks_exact(stride);
     let out = dst.chunks_exact_mut(block);
     let t = tables;
@@ -1216,5 +1237,63 @@ mod tests {
             }
             assert_eq!(ix.ix.as_flattened()[1..], was.ix.as_flattened()[..31], "entry {k}");
         }
+    }
+
+    #[test]
+    fn decode_reuses_thread_local_scratch() {
+        let tables = Tables::parse_with(BUILTIN, false).unwrap();
+        let src = [0u8; 4096];
+        let mut dst = vec![0u8; 16 * 16];
+        // Valid-sized empty/short calls or error recovery both exercise scratch resize/reuse cleanly.
+        let _ = decode(7, &src, &mut dst, &tables);
+        let cap_first = RECORDS.with(|s| s.borrow().capacity());
+        assert!(cap_first >= 16 * 32);
+        let _ = decode(1, &src, &mut dst[..8 * 8], &tables);
+        let cap_second = RECORDS.with(|s| s.borrow().capacity());
+        assert_eq!(cap_second, cap_first);
+    }
+
+    /// The reused records give the same bytes and the same errors as fresh
+    /// ones, for every format, also right after a failed or a larger decode
+    /// left other records behind.
+    #[test]
+    fn reused_records_decode_byte_for_byte_like_fresh_ones() {
+        let tables = Tables::parse_with(BUILTIN, false).unwrap();
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut noise = |len: usize| -> Vec<u8> {
+            (0..len)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed as u8
+                })
+                .collect()
+        };
+        let (mut checked, mut decoded) = (0, 0);
+        for round in 0..6 {
+            for bc in [1u8, 3, 4, 5, 6, 7] {
+                let block = if matches!(bc, 1 | 4) { 8 } else { 16 };
+                // Large, then small, then too short for its blocks: each call
+                // finds what the one before left in the records.
+                for (blocks, src_len) in [(64, 8192), (3, 1024), (32, 7), (5 + round, 2048)] {
+                    let src = noise(src_len);
+                    let mut reused = vec![0x5au8; blocks * block];
+                    let mut fresh = reused.clone();
+                    let got = decode(bc, &src, &mut reused, &tables);
+                    let want = decode_with(bc, &src, &mut fresh, &tables, &mut Vec::new());
+                    assert_eq!(got, want, "BC{bc}, {blocks} blocks, {src_len} bytes");
+                    assert_eq!(reused, fresh, "BC{bc}, {blocks} blocks, {src_len} bytes");
+                    checked += 1;
+                    decoded += usize::from(got.is_ok());
+                }
+            }
+        }
+        assert_eq!(checked, 6 * 6 * 4);
+        // Both outcomes are covered: whole streams and ones that run out.
+        assert!(decoded > 0 && decoded < checked, "{decoded} of {checked} decoded");
+        // A destination that is not whole blocks is refused either way.
+        let mut odd = [0u8; 9];
+        assert!(decode(1, &[0; 64], &mut odd, &tables).is_err());
     }
 }

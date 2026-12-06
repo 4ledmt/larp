@@ -63,6 +63,17 @@ pub fn packet(data: &[u8], index: usize) -> Option<Packet> {
     })
 }
 
+/// A frame's length and place, as [`read_frame_into`] reads them; its bytes
+/// are in the buffer that call was given.
+#[derive(Debug, Clone, Copy)]
+pub struct FrameMeta {
+    pub bits: usize,
+    /// Bit offset in the buffer where it starts, and where the next frame
+    /// starts (`None` when the buffer has no further frame).
+    pub start: usize,
+    pub next: Option<usize>,
+}
+
 /// One frame's bits gathered out of its packets.
 #[derive(Debug, Clone)]
 pub struct Frame {
@@ -127,12 +138,27 @@ impl Cursor<'_> {
 /// Reads the frame starting at bit `start` (a frame start inside a packet's
 /// payload) of `data`, a buffer of whole packets of one stream.
 pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
+    let mut out = Vec::new();
+    let meta = read_frame_into(data, start, &mut out)?;
+    Some(Frame {
+        data: out,
+        bits: meta.bits,
+        start: meta.start,
+        next: meta.next,
+    })
+}
+
+/// [`read_frame`] into `out`, which is cleared first and keeps its capacity
+/// from call to call. On `None` what `out` holds is meaningless.
+pub fn read_frame_into(data: &[u8], start: usize, out: &mut Vec<u8>) -> Option<FrameMeta> {
+    out.clear();
     let mut cursor = Cursor { data, pos: start };
     let bits = cursor.bits(LENGTH_BITS)? as usize;
     if bits <= LENGTH_BITS as usize || bits == 0x7fff {
         return None;
     }
-    let mut out = Vec::with_capacity(bits.div_ceil(8));
+    // Length is zero here, so this leaves room for the whole frame.
+    out.reserve(bits.div_ceil(8));
     let mut cursor = Cursor { data, pos: start };
     let mut rem_bytes = bits / 8;
     while rem_bytes > 0 {
@@ -171,12 +197,7 @@ pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
     }
     let end = cursor.pos;
     let next = next_frame(data, start, end);
-    Some(Frame {
-        data: out,
-        bits,
-        start,
-        next,
-    })
+    Some(FrameMeta { bits, start, next })
 }
 
 /// Where the frame after the one at `start`..`end` begins: right after it,
@@ -2233,6 +2254,79 @@ mod tests {
                 best.1
             );
             assert!(errors == 0 && snr > 40.0);
+        }
+    }
+
+    /// Two frames in packet 0: 40 bits at bit 32 and 48 bits at bit 72.
+    fn two_frame_packets() -> Vec<u8> {
+        let mut data = vec![0u8; 2 * PACKET_BYTES];
+        data[0..4].copy_from_slice(&(2u32 << 26).to_be_bytes());
+        data[PACKET_BYTES..PACKET_BYTES + 4].copy_from_slice(&(1u32 << 26).to_be_bytes());
+        let write_len = |buf: &mut [u8], bit_pos: usize, len: u16| {
+            for b in 0..15 {
+                let bit = ((len >> (14 - b)) & 1) as u8;
+                let p = bit_pos + b;
+                buf[p / 8] |= bit << (7 - (p % 8));
+            }
+        };
+        write_len(&mut data, 32, 40);
+        data[6] = 0xAB;
+        write_len(&mut data, 72, 48);
+        data[12] = 0xCD;
+        data
+    }
+
+    #[test]
+    fn read_frame_into_reuses_buffer_and_matches_read_frame() {
+        let data = two_frame_packets();
+        let mut scratch = Vec::new();
+        let m0 = read_frame_into(&data, 32, &mut scratch).unwrap();
+        let f0 = read_frame(&data, 32).unwrap();
+        assert_eq!((m0.bits, m0.start, m0.next), (f0.bits, f0.start, f0.next));
+        assert_eq!(scratch, f0.data);
+        let cap = scratch.capacity();
+        let m1 = read_frame_into(&data, m0.next.unwrap(), &mut scratch).unwrap();
+        let f1 = read_frame(&data, f0.next.unwrap()).unwrap();
+        assert_eq!((m1.bits, m1.start, m1.next), (f1.bits, f1.start, f1.next));
+        assert_eq!(scratch, f1.data);
+        assert_eq!(scratch.capacity(), cap);
+    }
+
+    /// A reused buffer that held more bytes than it now has room for must
+    /// still end up with room for the whole frame before it is filled.
+    #[test]
+    fn read_frame_into_reserves_the_whole_frame_in_a_used_buffer() {
+        let data = two_frame_packets();
+        let mut scratch = Vec::with_capacity(4);
+        scratch.extend_from_slice(&[1, 2, 3, 4]);
+        let meta = read_frame_into(&data, 72, &mut scratch).unwrap();
+        assert!(scratch.capacity() >= meta.bits.div_ceil(8));
+        assert_eq!(scratch, read_frame(&data, 72).unwrap().data);
+        // Garbage in front of a frame that is not there leaves no frame.
+        assert!(read_frame_into(&[0u8; 8], 0, &mut scratch).is_none());
+    }
+
+    /// A frame that fails to decode gives a frame of silence and leaves no
+    /// overlap of its own (or of the frame before it) to the next frame.
+    #[test]
+    fn a_bad_frame_is_silence_and_carries_nothing_on() {
+        for channels in [1, 2] {
+            let mut dec = Decoder::new(channels, 48_000);
+            for c in 0..channels {
+                dec.ch[c].out.fill(0.25);
+            }
+            let mut out = Vec::new();
+            assert!(dec.decode(&[0u8; 4], 16, &mut out).is_err());
+            assert_eq!(out.len(), FRAME_SAMPLES * channels);
+            assert!(out.iter().all(|&s| s == 0), "{channels} channels");
+            for c in 0..channels {
+                assert!(dec.ch[c].out.iter().all(|&s| s == 0.0));
+            }
+            // The stream keeps its timing: the next bad frame is silence too.
+            out.clear();
+            assert!(dec.decode(&[0u8; 4], 16, &mut out).is_err());
+            assert_eq!(out.len(), FRAME_SAMPLES * channels);
+            assert!(out.iter().all(|&s| s == 0));
         }
     }
 }
