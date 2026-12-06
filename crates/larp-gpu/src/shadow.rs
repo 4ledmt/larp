@@ -92,6 +92,10 @@ pub(crate) struct Shadow {
     /// A number no other copy has had. Its address is no name for a copy:
     /// one let go and another made may share it.
     id: u64,
+    /// For memory that is not write-watched: one past the last frame whose
+    /// pass over the heap's buffer views refreshed the copy whole (0:
+    /// none), with `LARP_HEAP_SPAN_CACHE` (`crate::draw::whole_due`).
+    whole_at: AtomicU64,
     /// With [`cards`], for a big title buffer: `buffer` is in the card's
     /// own memory, and this is the rest of the copy.
     card: Option<Card>,
@@ -1780,6 +1784,12 @@ impl Shadow {
         self.id
     }
 
+    /// The frame stamp of the heap buffer views pass's whole refreshes
+    /// (see the field).
+    pub(crate) fn whole_at(&self) -> &AtomicU64 {
+        &self.whole_at
+    }
+
     /// An answer of [`find`] the bind path kept (`crate::draw`) is used again: a window's use is noted
     /// as [`loose`] notes each ask, so that [`let_go_idle`] lets it go only
     /// after the idle time from its last use.
@@ -1945,6 +1955,7 @@ impl Shadow {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 NEXT.fetch_add(1, Ordering::Relaxed)
             },
+            whole_at: AtomicU64::new(0),
             card: None,
             seen: AtomicU64::new(u64::MAX),
             window: false,
