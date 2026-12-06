@@ -64,6 +64,10 @@ pub(crate) struct Pending {
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
+    /// It holds one of the historical preload's places
+    /// ([`DrawnPreload`]): kept resident from an earlier run's draws with
+    /// nothing in this run asking for it yet.
+    preloaded: AtomicBool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -87,6 +91,7 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             base: None,
+            preloaded: AtomicBool::new(false),
         }
     }
 
@@ -106,6 +111,7 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             base: Some(base.clone()),
+            preloaded: AtomicBool::new(false),
         }
     }
 
@@ -180,7 +186,12 @@ impl Pending {
         // pipelines that draws asked for in earlier runs (`drawn-pipelines.txt`)
         // are also kept resident unless opted out or Windows commit headroom is low.
         let compute = self.computes();
-        let keep_drawn = !compute && keep_drawn_pipeline(&self.key);
+        // Only a pipeline nothing has asked for yet is a historical preload:
+        // one a draw asked for is kept whatever the policy.
+        let preload = (!compute && !keep_graphics_pipelines() && self.asked.load(Ordering::Relaxed) == u64::MAX)
+            .then(|| DrawnPreload::take(&self.key))
+            .flatten();
+        let keep_drawn = preload.is_some();
         let keep_resident = compute || keep_graphics_pipelines() || keep_drawn;
         let warming = self.needs_blob_only(keep_resident);
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
@@ -197,7 +208,14 @@ impl Pending {
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             let prev = kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
             if keep_drawn && made.is_some() && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
-                refresh_drawn_commit_guard();
+                refresh_drawn_guards();
+            }
+            // A preload that failed, or that a draw asked for meanwhile,
+            // gives its place back (when `preload` is dropped).
+            if let Some(preload) = preload
+                && made.is_some()
+            {
+                preload.hold(self);
             }
             let _ = self.made.set(made);
         } else {
@@ -392,23 +410,183 @@ fn refresh_drawn_commit_guard() {
     }
 }
 
+/// The card's memory in use at or past the layer's target
+/// (`crate::cardmem::Figures::target`: the budget less a sixteenth of it,
+/// at least 256 MiB).
+fn drawn_vram_pressure(used: u64, target: u64) -> bool {
+    used >= target
+}
+
+/// Set for the rest of the launch once the card's memory was seen at its
+/// target while historical pipelines were being kept.
+static DRAWN_VRAM_LOW: AtomicBool = AtomicBool::new(false);
+/// The last look at the card's memory gave figures with a budget: with
+/// none, the historical preload waits for a look that does.
+static DRAWN_VRAM_KNOWN: AtomicBool = AtomicBool::new(false);
+
+/// Looks at the card's memory (`crate::cardmem::figures`, held per frame
+/// and at most 50 ms while none begins): never per pipeline nor under
+/// [`QUEUE`], only at the warmup's start, every
+/// [`DRAWN_COMMIT_CHECK_STRIDE`] kept pipelines and from the progress
+/// thread while a batch is being made.
+fn refresh_drawn_vram_guard() {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    static UNKNOWN_WARNED: AtomicBool = AtomicBool::new(false);
+    if DRAWN_VRAM_LOW.load(Ordering::Relaxed) {
+        return;
+    }
+    match crate::cardmem::figures() {
+        Some(f) if f.budget != 0 => {
+            DRAWN_VRAM_KNOWN.store(true, Ordering::Relaxed);
+            if drawn_vram_pressure(f.used, f.target()) {
+                DRAWN_VRAM_LOW.store(true, Ordering::Relaxed);
+                if !WARNED.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        used_mib = f.used >> 20,
+                        budget_mib = f.budget >> 20,
+                        target_mib = f.target() >> 20,
+                        held = DRAWN_PRELOADED.load(Ordering::Relaxed),
+                        "pipelines: the card's memory reached the layer's target; no more graphics pipelines of earlier runs are preloaded in this launch (those held stay)"
+                    );
+                }
+            }
+        }
+        _ => {
+            DRAWN_VRAM_KNOWN.store(false, Ordering::Relaxed);
+            if !UNKNOWN_WARNED.swap(true, Ordering::Relaxed) {
+                tracing::warn!("pipelines: the card's memory could not be read; graphics pipelines of earlier runs wait to be preloaded until it can");
+            }
+        }
+    }
+}
+
+/// Both guards of the historical preload: Windows commit and the card's memory.
+fn refresh_drawn_guards() {
+    refresh_drawn_commit_guard();
+    refresh_drawn_vram_guard();
+}
+
+/// Whether the historical preload is paused: commit or the card's memory
+/// low, or the card's memory not known.
+fn drawn_preload_paused() -> bool {
+    DRAWN_COMMIT_LOW.load(Ordering::Relaxed)
+        || DRAWN_VRAM_LOW.load(Ordering::Relaxed)
+        || !DRAWN_VRAM_KNOWN.load(Ordering::Relaxed)
+}
+
 fn drawn_before(key: &str) -> bool {
     static DRAWN: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
     DRAWN
         .get_or_init(|| {
-            refresh_drawn_commit_guard();
+            refresh_drawn_guards();
             let drawn = super::created::drawn();
+            let limit = drawn_pipeline_limit();
             tracing::info!(
                 count = drawn.len(),
-                "pipelines: graphics pipelines draws asked for in earlier runs are kept resident (LARP_KEEP_DRAWN_PIPELINES=0 to disable)"
+                limit = limit.map_or_else(|| "none".to_owned(), |n| n.to_string()),
+                "pipelines: graphics pipelines draws asked for in earlier runs are kept resident, up to the limit, while Windows commit and the card's memory have room (LARP_KEEP_DRAWN_PIPELINES=0 to disable, LARP_DRAWN_PIPELINE_LIMIT to cap)"
             );
+            if keep_graphics_pipelines() {
+                tracing::info!("pipelines: every graphics pipeline is kept resident (keep_graphics_pipelines), so the historical preload's limit and guards do not apply");
+            }
             drawn
         })
         .contains(key)
 }
 
-fn keep_drawn_pipeline(key: &str) -> bool {
-    keep_drawn_pipelines_enabled() && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed) && drawn_before(key)
+/// `LARP_DRAWN_PIPELINE_LIMIT`: how many graphics pipelines of earlier
+/// runs' draws are preloaded and kept with nothing in this run asking for
+/// them. Unset, empty, `default`, `unlimited` or `none`: no count (the
+/// commit and card memory guards still hold); `0`: none; `N`: at most N.
+/// A count of objects: a pipeline's memory is the driver's and unknown.
+fn parse_drawn_pipeline_limit(value: Option<&str>) -> Result<Option<u64>, String> {
+    let Some(v) = value.map(str::trim) else { return Ok(None) };
+    if v.is_empty() || ["default", "unlimited", "none", "inherit"].iter().any(|w| v.eq_ignore_ascii_case(w)) {
+        return Ok(None);
+    }
+    v.parse::<u64>().map(Some).map_err(|_| v.to_owned())
+}
+
+fn drawn_pipeline_limit() -> Option<u64> {
+    static LIMIT: OnceLock<Option<u64>> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let raw = std::env::var("LARP_DRAWN_PIPELINE_LIMIT").ok();
+        match parse_drawn_pipeline_limit(raw.as_deref()) {
+            Ok(limit) => limit,
+            Err(bad) => {
+                tracing::warn!(value = %bad, "pipelines: LARP_DRAWN_PIPELINE_LIMIT is not a count; no limit");
+                None
+            }
+        }
+    })
+}
+
+/// Historical preloads held now ([`DrawnPreload`]): kept from an earlier
+/// run's draws with nothing in this run asking for them. Apart from
+/// [`KEPT_FOR_DRAWS`], which counts every kept graphics pipeline.
+static DRAWN_PRELOADED: AtomicU64 = AtomicU64::new(0);
+
+/// Takes a place in `held` if fewer than `limit` are taken.
+fn take_place(held: &AtomicU64, limit: Option<u64>) -> bool {
+    held.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| limit.is_none_or(|l| n < l).then_some(n + 1))
+        .is_ok()
+}
+
+/// A place of the historical preload taken for one pipeline while it is
+/// made: given back when dropped, unless [`DrawnPreload::hold`] keeps it
+/// with the pipeline (until a draw asks for it, [`ready`]).
+struct DrawnPreload(());
+
+impl DrawnPreload {
+    /// A place for the pipeline of `key` if earlier runs drew with it, the
+    /// preload is on, its guards are not tripped and the limit has room.
+    /// Its history is read first: the read looks at commit and the card's
+    /// memory, so the guards are read after it.
+    fn take(key: &str) -> Option<DrawnPreload> {
+        if !keep_drawn_pipelines_enabled() || !drawn_before(key) || drawn_preload_paused() {
+            return None;
+        }
+        if !take_place(&DRAWN_PRELOADED, drawn_pipeline_limit()) {
+            static FULL: AtomicBool = AtomicBool::new(false);
+            if !FULL.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    limit = drawn_pipeline_limit().unwrap_or(0),
+                    "pipelines: the historical preload's limit is reached; further pipelines of earlier runs are made when a draw asks"
+                );
+            }
+            return None;
+        }
+        Some(DrawnPreload(()))
+    }
+
+    /// The pipeline keeps the place, unless a draw has asked for it
+    /// already. With [`preload_asked_for`] (a draw's ask, then the place)
+    /// either this sees the ask or that sees the place: both fence.
+    fn hold(self, p: &Pending) {
+        p.preloaded.store(true, Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if p.asked.load(Ordering::Relaxed) != u64::MAX && p.preloaded.swap(false, Ordering::AcqRel) {
+            // Asked for meanwhile and the ask did not see the place: it
+            // goes back as `self` is dropped.
+            return;
+        }
+        // Kept, or the ask gave the place back already.
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for DrawnPreload {
+    fn drop(&mut self) {
+        DRAWN_PRELOADED.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// A draw asked for `p`: a historical preload it held is one no more.
+fn preload_asked_for(p: &Pending) {
+    std::sync::atomic::fence(Ordering::SeqCst);
+    if p.preloaded.swap(false, Ordering::AcqRel) {
+        DRAWN_PRELOADED.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Sets the startup policy before any host pipelines are created.
@@ -507,6 +685,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         if !p.computes() {
             // The next start keeps it resident once made ([`drawn_before`]).
             super::created::note_drawn(&p.key);
+            preload_asked_for(p);
         }
     }
     if p.made.get().is_none() {
@@ -1217,6 +1396,12 @@ fn progress() {
                         refresh_drawn_commit_guard();
                     }
                 }
+            }
+            // The card's memory while a batch is being made (every 250 ms;
+            // the look is per frame), so a warmup that fills it stops
+            // preloading within a quarter of a second.
+            if keep_drawn_pipelines_enabled() && !keep_graphics_pipelines() && WAITING.load(Ordering::Relaxed) > 0 {
+                refresh_drawn_vram_guard();
             }
             let waiting = WAITING.load(Ordering::Relaxed);
             let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
@@ -1943,4 +2128,73 @@ mod tests {
         assert!(!drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES));
         assert!(!drawn_commit_headroom_low(16 << 30));
     }
+
+    #[test]
+    fn drawn_pipeline_limit_reads_default_none_and_counts() {
+        for v in [None, Some(""), Some(" default "), Some("UNLIMITED"), Some("none"), Some("inherit")] {
+            assert_eq!(parse_drawn_pipeline_limit(v), Ok(None), "{v:?}");
+        }
+        assert_eq!(parse_drawn_pipeline_limit(Some("0")), Ok(Some(0)));
+        assert_eq!(parse_drawn_pipeline_limit(Some(" 1000 ")), Ok(Some(1000)));
+        assert!(parse_drawn_pipeline_limit(Some("-1")).is_err());
+        assert!(parse_drawn_pipeline_limit(Some("lots")).is_err());
+    }
+
+    /// The card's memory guard trips at the layer's target, which keeps a
+    /// sixteenth of the budget (at least 256 MiB) free.
+    #[test]
+    fn drawn_vram_guard_trips_at_the_cards_target() {
+        let f = crate::cardmem::Figures { budget: 7 << 30, system: 7 << 30, used: 0 };
+        let target = f.target();
+        assert_eq!(target, (7u64 << 30) - (7u64 << 30) / 16);
+        assert!(!drawn_vram_pressure(target - 1, target));
+        assert!(drawn_vram_pressure(target, target));
+        assert!(drawn_vram_pressure(8 << 30, target));
+        let small = crate::cardmem::Figures { budget: 2 << 30, system: 2 << 30, used: 0 };
+        assert_eq!(small.target(), (2u64 << 30) - (256 << 20));
+    }
+
+    #[test]
+    fn the_preload_limit_hands_out_places_up_to_it() {
+        let held = AtomicU64::new(0);
+        assert!(!take_place(&held, Some(0)));
+        assert!(take_place(&held, Some(2)));
+        assert!(take_place(&held, Some(2)));
+        assert!(!take_place(&held, Some(2)));
+        assert_eq!(held.load(Ordering::Relaxed), 2);
+        held.fetch_sub(1, Ordering::Relaxed);
+        assert!(take_place(&held, Some(2)));
+        assert!((0..100).all(|_| take_place(&held, None)));
+        assert_eq!(held.load(Ordering::Relaxed), 102);
+    }
+
+    /// A held place goes back once, when a draw asks; a preload asked for
+    /// before it is held, or dropped (a failed make), gives its place back.
+    #[test]
+    fn a_preload_place_goes_back_once() {
+        let _serial = PRELOAD_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let at = || DRAWN_PRELOADED.load(Ordering::Relaxed);
+        let start = at();
+        let p = pending("vertex", "preloaded");
+        DRAWN_PRELOADED.fetch_add(1, Ordering::AcqRel);
+        DrawnPreload(()).hold(&p);
+        assert_eq!(at(), start + 1);
+        preload_asked_for(&p);
+        assert_eq!(at(), start);
+        preload_asked_for(&p);
+        assert_eq!(at(), start);
+
+        let q = pending("vertex", "asked first");
+        q.asked.store(7, Ordering::Relaxed);
+        DRAWN_PRELOADED.fetch_add(1, Ordering::AcqRel);
+        DrawnPreload(()).hold(&q);
+        assert_eq!(at(), start);
+        assert!(!q.preloaded.load(Ordering::Relaxed));
+
+        DRAWN_PRELOADED.fetch_add(1, Ordering::AcqRel);
+        drop(DrawnPreload(()));
+        assert_eq!(at(), start);
+    }
+
+    static PRELOAD_TESTS: Mutex<()> = Mutex::new(());
 }
