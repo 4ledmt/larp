@@ -481,6 +481,103 @@ pub(crate) struct State {
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    /// With `LARP_FAST_BIND`: the root views binds found by address
+    /// ([`RootKept`]).
+    root_kept: RootKept,
+}
+
+/// What a root view a bind found by address rests on, as
+/// [`InputKey`]'s first three: the host list's refreshes
+/// (`HostList::refresh_key`), the count of copy changes
+/// (`descriptor::stage::seq`) and the frame. While all three stay, the
+/// copy `crate::shadow::find` gives for the address is the same, and the
+/// list has the refresh the bind asked for (a refresh asked again would
+/// add nothing).
+type RootStands = ((u64, u64), u64, u64);
+
+/// A root view as a bind asks for it: a shader resource view (or a
+/// constant buffer view), its title address, the bytes the engine gave
+/// (0: none) and whether the shader adds the bytes it begins early by.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct RootAsk {
+    srv: bool,
+    address: u64,
+    size: u64,
+    biased: bool,
+}
+
+/// With `LARP_FAST_BIND=1`: per bind point and root parameter, the last
+/// root view a bind found by address in a host copy, with the copy and
+/// the host GPU address it was bound at. The title sets its root views at
+/// every draw, mostly the same ones (a pass's constants, its streams): a
+/// bind that asks the same view under the same [`RootStands`] binds the
+/// same address, and its find (a memo look-up, a hold of the copy) and its
+/// refresh (the list's lock and set) would change nothing. Only answers
+/// of a copy the CPU brings up to date are kept: memory the GPU owns notes
+/// each use on its own (`Shadow::owned_use`), and views outside copies
+/// (blocks of the list, scratch fills, zeros) are made anew.
+struct RootKept<T = crate::shadow::Shadow> {
+    at: [Vec<Option<(RootAsk, RootStands, std::sync::Arc<T>, u64)>>; 2],
+    /// The frame of the answers: a new frame lets every kept copy go (as
+    /// the memo does), so that none is held past the frames it was asked
+    /// in (`crate::shadow::let_go_idle`).
+    frame: u64,
+}
+
+impl<T> Default for RootKept<T> {
+    fn default() -> Self {
+        Self { at: [Vec::new(), Vec::new()], frame: 0 }
+    }
+}
+
+impl<T> RootKept<T> {
+    /// Before a look under `stands`: answers of another frame let go.
+    fn begin(&mut self, stands: RootStands) {
+        if self.frame != stands.2 {
+            self.clear();
+            self.frame = stands.2;
+        }
+    }
+
+    /// The copy and host address kept for `ask` at `param`, if kept under
+    /// `stands`.
+    fn hit(&self, compute: bool, param: u32, ask: RootAsk, stands: RootStands) -> Option<(&std::sync::Arc<T>, u64)> {
+        match self.at[usize::from(compute)].get(param as usize) {
+            Some(Some((a, s, copy, gpu))) if *a == ask && *s == stands => Some((copy, *gpu)),
+            _ => None,
+        }
+    }
+
+    fn keep(&mut self, compute: bool, param: u32, ask: RootAsk, stands: RootStands, copy: std::sync::Arc<T>, gpu: u64) {
+        let at = &mut self.at[usize::from(compute)];
+        if at.len() <= param as usize {
+            at.resize_with(param as usize + 1, || None);
+        }
+        at[param as usize] = Some((ask, stands, copy, gpu));
+    }
+
+    fn forget(&mut self, compute: bool, param: u32) {
+        if let Some(slot) = self.at[usize::from(compute)].get_mut(param as usize) {
+            *slot = None;
+        }
+    }
+
+    fn clear(&mut self) {
+        for at in &mut self.at {
+            at.clear();
+        }
+    }
+}
+
+/// Whether binds keep root views ([`RootKept`]): `LARP_FAST_BIND=1`, and
+/// not in a diagnostics build, whose checks compare every find.
+fn fast_bind() -> bool {
+    !cfg!(feature = "diagnostics") && crate::perf_flags::fast_bind()
+}
+
+/// [`RootStands`] now.
+fn root_stands(list: &HostList) -> RootStands {
+    (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current())
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -809,6 +906,7 @@ impl State {
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
         self.memo.clear();
+        self.root_kept.clear();
         self.input_vertex = None;
         self.input_index = None;
         self.input_copies.clear();
@@ -1921,19 +2019,35 @@ pub(crate) fn dispatched() -> u64 {
 ///
 /// `size`: what the engine's setter stored for the view (0: nothing).
 fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Option<u64> {
+    root_view_kept(list, memo, address, size, false).0
+}
+
+/// [`root_view`], with the copy it was bound in where `keep` asks and the
+/// answer can be kept ([`RootKept`]: a copy the CPU brings up to date,
+/// bound in place).
+fn root_view_kept(
+    list: &HostList,
+    memo: &mut Memo,
+    address: u64,
+    size: u64,
+    keep: bool,
+) -> (Option<u64>, Option<std::sync::Arc<crate::shadow::Shadow>>) {
     // A root view at a null address: a buffer of zeros, what a null view
     // reads, and no copy of the memory from 0 on.
     if crate::shadow::in_null_page(address) {
-        return crate::shadow::zeros();
+        return (crate::shadow::zeros(), None);
     }
-    let shadow = memo.find(address, 1, Asker::RootCbv)?;
+    let Some(shadow) = memo.find(address, 1, Asker::RootCbv) else {
+        return (None, None);
+    };
     let len = shadow.left(address).min(1 << 16);
     let gpu = shadow.gpu(address);
     // Who asks: with the engine's size, it is what the reader may read.
     let ask = if size != 0 { Ask::sized(Who::RootCbv, size) } else { Ask::sizeless(Who::RootCbv) };
     if gpu % 256 == 0 {
         shadow.refresh(list, address, len, ask);
-        return Some(gpu);
+        let kept = (keep && !shadow.only_held()).then_some(shadow);
+        return (Some(gpu), kept);
     }
     // Memory the GPU owns: from its host copy, on the card where the list
     // stands.
@@ -1941,13 +2055,15 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
         shadow.refresh(list, address, len, ask);
         if let Some(gpu) = list.card_constants(&shadow, address, len) {
             crate::host::CARD_CONSTANTS[6].fetch_add(1, Ordering::Relaxed);
-            return Some(gpu);
+            return (Some(gpu), None);
         }
         crate::regions::refused(crate::regions::Refused::Constants, address as usize, len as usize);
     }
-    let (gpu, to) = list.scratch(len)?;
+    let Some((gpu, to)) = list.scratch(len) else {
+        return (None, None);
+    };
     list.defer_fill(to, address as *const u8, len as usize, crate::host::StepFrom::FillRoot);
-    Some(gpu)
+    (Some(gpu), None)
 }
 
 /// The user-data dword `USER_VIEW_BIAS` of the root view at `slot` of
@@ -2221,6 +2337,7 @@ impl State {
             input_vertex,
             input_index,
             input_copies,
+            root_kept,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -2290,6 +2407,7 @@ impl State {
         *input_vertex = None;
         *input_index = None;
         input_copies.reuse();
+        root_kept.clear();
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -2727,6 +2845,7 @@ impl State {
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;
+        self.root_kept.clear();
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -3328,7 +3447,7 @@ impl State {
                         #[cfg(feature = "diagnostics")]
                         crate::nullviews::clear();
                         // The shader adds the bytes a raw view begins early by.
-                        let gpu = self.root_srv(list, address, size, plan.biased(slot));
+                        let gpu = self.root_srv_kept(list, compute, param, address, size, plan.biased(slot));
                         if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
                             return false;
                         }
@@ -3342,7 +3461,7 @@ impl State {
                         .upload_view(list, address)
                         .map(|(_, _, gpu, _)| gpu)
                         .filter(|gpu| gpu % 256 == 0);
-                    let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, address, size)) else {
+                    let Some(gpu) = block.or_else(|| self.root_cbv(list, compute, param, address, size)) else {
                         continue;
                     };
                     // SAFETY: an open list; the address is in live memory.
@@ -3507,6 +3626,66 @@ impl State {
     /// first megabyte was never brought up to date - meshes without bodies,
     /// exploded triangles.)
     fn root_srv(&mut self, list: &HostList, address: u64, size: u64, biased: bool) -> Option<u64> {
+        self.root_srv_with(list, address, size, biased, false).0
+    }
+
+    /// A root constant buffer view at `address` for root parameter `param`
+    /// ([`root_view`]), with `LARP_FAST_BIND` the one the last bind there
+    /// found if it stands ([`RootKept`]).
+    fn root_cbv(&mut self, list: &HostList, compute: bool, param: u32, address: u64, size: u64) -> Option<u64> {
+        if !fast_bind() {
+            return root_view(list, &mut self.memo, address, size);
+        }
+        let ask = RootAsk { srv: false, address, size, biased: false };
+        let stands = root_stands(list);
+        self.root_kept.begin(stands);
+        if let Some((copy, gpu)) = self.root_kept.hit(compute, param, ask, stands) {
+            // What the memo's answer notes (`Memo::find`); the list has
+            // the refresh.
+            copy.used_again();
+            return Some(gpu);
+        }
+        let (gpu, kept) = root_view_kept(list, &mut self.memo, address, size, true);
+        match (gpu, kept) {
+            (Some(gpu), Some(copy)) => self.root_kept.keep(compute, param, ask, stands, copy, gpu),
+            _ => self.root_kept.forget(compute, param),
+        }
+        gpu
+    }
+
+    /// [`State::root_srv`] for root parameter `param`, with
+    /// `LARP_FAST_BIND` the one the last bind there found if it stands
+    /// ([`RootKept`]). A view in a block the list handed out is not kept:
+    /// blocks come with the list's recording.
+    fn root_srv_kept(&mut self, list: &HostList, compute: bool, param: u32, address: u64, size: u64, biased: bool) -> Option<u64> {
+        if !fast_bind() || crate::shadow::in_null_page(address) || self.in_upload_block(address) {
+            return self.root_srv(list, address, size, biased);
+        }
+        let ask = RootAsk { srv: true, address, size, biased };
+        let stands = root_stands(list);
+        self.root_kept.begin(stands);
+        if let Some((copy, gpu)) = self.root_kept.hit(compute, param, ask, stands) {
+            copy.used_again();
+            return Some(gpu);
+        }
+        let (gpu, kept) = self.root_srv_with(list, address, size, biased, true);
+        match (gpu, kept) {
+            (Some(gpu), Some(copy)) => self.root_kept.keep(compute, param, ask, stands, copy, gpu),
+            _ => self.root_kept.forget(compute, param),
+        }
+        gpu
+    }
+
+    /// [`State::root_srv`], with the copy it was bound in where `keep`
+    /// asks and the answer can be kept ([`RootKept`]).
+    fn root_srv_with(
+        &mut self,
+        list: &HostList,
+        address: u64,
+        size: u64,
+        biased: bool,
+        keep: bool,
+    ) -> (Option<u64>, Option<std::sync::Arc<crate::shadow::Shadow>>) {
         #[cfg(feature = "diagnostics")]
         let null = |why: u8| {
             crate::nullviews::path(crate::nullviews::PATH_ROOT);
@@ -3515,34 +3694,35 @@ impl State {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::buffer_null;
         if crate::shadow::in_null_page(address) {
-            return None;
+            return (None, None);
         }
-        let (gpu, offset) = if self.in_upload_block(address) {
+        let (gpu, offset, copy) = if self.in_upload_block(address) {
             let Some((_, offset, gpu, _)) = self.upload_view(list, address) else {
                 #[cfg(feature = "diagnostics")]
                 null(buffer_null::NO_COPY);
-                return None;
+                return (None, None);
             };
-            (gpu, offset)
+            (gpu, offset, None)
         } else {
             let Some(s) = self.memo.find(address, 1, Asker::RootSrv) else {
                 #[cfg(feature = "diagnostics")]
                 null(buffer_null::NO_COPY);
-                return None;
+                return (None, None);
             };
             refresh_root_srv(list, &s, address, size, s.left(address));
             // SAFETY: a live buffer.
             let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-            (s.gpu(address), s.gpu(address) - base)
+            let (gpu, offset) = (s.gpu(address), s.gpu(address) - base);
+            (gpu, offset, (keep && !s.only_held()).then_some(s))
         };
         match (biased, offset & 15) {
-            (true, bias) => Some(gpu - bias),
-            (false, 0) => Some(gpu),
+            (true, bias) => (Some(gpu - bias), copy),
+            (false, 0) => (Some(gpu), copy),
             (false, _) => {
                 once!(address = format_args!("{address:#x}"), "root SRV: not on 16 bytes, it reads zeros");
                 #[cfg(feature = "diagnostics")]
                 null(buffer_null::ROOT_OFF_16);
-                None
+                (None, None)
             }
         }
     }
@@ -7733,5 +7913,177 @@ mod span_cache_tests {
             assert!(r.iter().filter(|&&f| f == 7).count() <= 1, "copy {i}: {r:?}");
             assert_eq!(stamps[i].load(Ordering::SeqCst), 9);
         }
+    }
+}
+
+#[cfg(test)]
+mod fast_bind_tests {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Arc;
+
+    use super::{RootAsk, RootKept, RootStands};
+
+    /// A model of what a root view's bind depends on: host lists with their
+    /// refresh epochs and sets (`HostList::refresh_key`,
+    /// `Deferred::refreshed`), the count of copy changes and the frame.
+    struct World {
+        seq: u64,
+        frame: u64,
+        list: u64,
+        epoch: u64,
+        next_list: u64,
+        /// The list's refreshes since its set was last emptied, and every
+        /// refresh step it pushed, in order (what its submission runs).
+        refreshed: HashSet<(u32, u64, u64)>,
+        steps: Vec<(u64, u32, u64, u64)>,
+        copies: HashMap<(u64, u64), Arc<u32>>,
+        used: u64,
+    }
+
+    impl World {
+        fn new() -> Self {
+            Self { seq: 1, frame: 1, list: 1, epoch: 0, next_list: 2, refreshed: HashSet::new(), steps: Vec::new(), copies: HashMap::new(), used: 0 }
+        }
+
+        fn stands(&self) -> RootStands {
+            ((self.list, self.epoch), self.seq, self.frame)
+        }
+
+        /// `crate::shadow::find`: the same copy while the count stays.
+        fn find(&mut self, address: u64) -> Arc<u32> {
+            let key = (address >> 16, self.seq);
+            let n = self.copies.len() as u32;
+            self.copies.entry(key).or_insert_with(|| Arc::new(n)).clone()
+        }
+
+        /// The bind without the cache: find, refresh, the host address.
+        fn resolve(&mut self, ask: RootAsk) -> (Arc<u32>, u64) {
+            let copy = self.find(ask.address);
+            self.used += 1;
+            let len = if ask.srv && ask.size != 0 { ask.size | 1 << 63 } else { 1 << 16 };
+            if self.refreshed.insert((*copy, ask.address, len)) {
+                self.steps.push((self.list, *copy, ask.address, len));
+            }
+            let gpu = (u64::from(*copy) << 32) + (ask.address & 0xffff) - if ask.biased { ask.address & 15 } else { 0 };
+            (copy, gpu)
+        }
+    }
+
+    /// One bind through [`RootKept`], as `State::root_cbv` and
+    /// `State::root_srv_kept` make it.
+    fn bind_fast(world: &mut World, kept: &mut RootKept<u32>, compute: bool, param: u32, ask: RootAsk) -> u64 {
+        let stands = world.stands();
+        kept.begin(stands);
+        if let Some((_, gpu)) = kept.hit(compute, param, ask, stands) {
+            world.used += 1;
+            return gpu;
+        }
+        let (copy, gpu) = world.resolve(ask);
+        kept.keep(compute, param, ask, stands, copy, gpu);
+        gpu
+    }
+
+    #[test]
+    fn kept_root_views_bind_what_the_plain_path_binds_and_refresh_the_same() {
+        let (mut plain, mut fast) = (World::new(), World::new());
+        let mut kept = RootKept::<u32>::default();
+        let mut state: u64 = 7;
+        let mut next = |m: u64| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) % m
+        };
+        let (mut hits, mut binds) = (0u64, 0u64);
+        // What the title has set at each root parameter: most draws set
+        // the same views again, some set others.
+        let mut roots: [[Option<RootAsk>; 6]; 2] = [[None; 6]; 2];
+        for _ in 0..50_000 {
+            match next(100) {
+                // A title copy or work that writes title memory: the list's
+                // refreshes emptied (`HostList::defer_copy`, `defer`).
+                0..=2 => {
+                    for w in [&mut plain, &mut fast] {
+                        w.refreshed.clear();
+                        w.epoch += 1;
+                    }
+                }
+                // A change of host copies.
+                3 => {
+                    for w in [&mut plain, &mut fast] {
+                        w.seq += 1;
+                    }
+                }
+                // A new frame.
+                4 => {
+                    for w in [&mut plain, &mut fast] {
+                        w.frame += 1;
+                    }
+                }
+                // The list cut at a wait (`State::replay`): a new host list.
+                5 => {
+                    for w in [&mut plain, &mut fast] {
+                        w.list = w.next_list;
+                        w.next_list += 1;
+                        w.epoch = 0;
+                        w.refreshed.clear();
+                    }
+                    kept.clear();
+                }
+                // The list's submission ran (`State::tables_done`) or was reset.
+                6 => kept.clear(),
+                _ => {
+                    let compute = next(4) == 0;
+                    let param = next(6) as u32;
+                    let set = &mut roots[usize::from(compute)][param as usize];
+                    let ask = match *set {
+                        Some(ask) if next(4) != 0 => ask,
+                        _ => {
+                            let srv = next(2) == 0;
+                            let ask = RootAsk {
+                                srv,
+                                address: 0x10_0000 + next(8) * 0x1_0000 + next(4) * 0x100 + if srv { next(2) * 4 } else { 0 },
+                                size: if next(3) == 0 { 0 } else { 256 * (1 + next(3)) },
+                                biased: srv && next(2) == 0,
+                            };
+                            *set = Some(ask);
+                            ask
+                        }
+                    };
+                    binds += 1;
+                    let hit = kept.hit(compute, param, ask, fast.stands()).is_some() && kept.frame == fast.frame;
+                    hits += u64::from(hit);
+                    let a = plain.resolve(ask).1;
+                    let b = bind_fast(&mut fast, &mut kept, compute, param, ask);
+                    assert_eq!(a, b, "the same host address bound for {ask:?}");
+                }
+            }
+            // The same refresh steps pushed in the same order, and the same
+            // uses noted.
+            assert_eq!(plain.steps, fast.steps);
+            assert_eq!(plain.refreshed, fast.refreshed);
+            assert_eq!(plain.used, fast.used);
+        }
+        assert!(hits > binds / 4, "the model should reuse often: {hits} of {binds}");
+    }
+
+    #[test]
+    fn nothing_is_kept_across_a_frame_or_a_cut() {
+        let mut kept = RootKept::<u32>::default();
+        let ask = RootAsk { srv: false, address: 0x1000, size: 0, biased: false };
+        let stands: RootStands = ((1, 0), 1, 5);
+        kept.begin(stands);
+        kept.keep(false, 2, ask, stands, Arc::new(9), 0x55);
+        assert_eq!(kept.hit(false, 2, ask, stands).map(|h| h.1), Some(0x55));
+        // Another list, epoch, count of changes or frame: not the answer.
+        for other in [((2, 0), 1, 5), ((1, 1), 1, 5), ((1, 0), 2, 5)] {
+            assert!(kept.hit(false, 2, ask, other).is_none());
+        }
+        assert!(kept.hit(true, 2, ask, stands).is_none());
+        assert!(kept.hit(false, 3, ask, stands).is_none());
+        let next_frame: RootStands = ((1, 0), 1, 6);
+        kept.begin(next_frame);
+        assert!(kept.at.iter().all(Vec::is_empty), "a new frame lets every copy go");
+        kept.keep(false, 2, ask, next_frame, Arc::new(9), 0x55);
+        kept.forget(false, 2);
+        assert!(kept.hit(false, 2, ask, next_frame).is_none());
     }
 }
