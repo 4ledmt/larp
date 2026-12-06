@@ -144,6 +144,7 @@ impl<T: Send + 'static> Fifo<T> {
 
     /// Runs what the line holds, then ends its thread. Later pushes run
     /// where they are made.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn close(&self) {
         {
             let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
