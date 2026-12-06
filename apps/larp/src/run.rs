@@ -10,7 +10,7 @@ pub fn run(
     strict: bool,
     execute: bool,
     console: Option<Console>,
-    stream_budget: Option<u64>,
+    stream_budget: crate::perfcfg::Stream,
     card_budget: Option<u64>,
     title_args: &[String],
 ) -> Result<()> {
@@ -223,7 +223,7 @@ pub fn run(
     crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
-    crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
+    crate::hooks::stream_pager(&hash, image.base(), stream_budget.budget()).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
     crate::hooks::render_phases(&hash, image.base());
@@ -682,17 +682,21 @@ mod prompt_style_tests {
 /// The start options chosen in the settings menu (its own file beside the
 /// title's settings file, `larp_hle::settings`): each variable the
 /// environment does not set is set from it, each budget the command line
-/// does not give is taken from it. Also reads NVIDIA's shader heap for the
-/// menu. Run before anything reads them (the advisor, the mods, the title).
-pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Option<u64>, Option<u64>) {
+/// does not give is taken from it. The performance and memory options are
+/// resolved here too, once ([`crate::perfcfg`]). Also reads NVIDIA's
+/// shader heap for the menu. Run before anything reads them (the advisor,
+/// the mods, the title, the GPU's switches).
+pub fn menu_choices(
+    exe: &Path,
+    stream: Option<crate::perfcfg::Stream>,
+    profile: Option<crate::perfcfg::Profile>,
+    card: Option<u64>,
+) -> (crate::perfcfg::Stream, Option<u64>) {
     #[cfg(windows)]
     larp_hle::settings::shader_heap_is(crate::nvprofile::query_heap_mb("larp.exe"));
-    let Ok(cfg) = larp_core::Config::load() else { return (stream, card) };
-    let title_dir = exe.parent().unwrap_or(Path::new("."));
-    let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
-    let title = larp_hle::runtime::Title::from_manifest(&manifest);
-    let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
-    let settings = storage.with_file_name("settings.ini");
+    let settings = settings_file(exe);
+    let stream = perf_choices(settings.as_deref(), stream, profile);
+    let Some(settings) = settings else { return (stream, card) };
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
     let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 9] = [
         ("controls", "LARP_CONTROLS", |v| match v {
@@ -726,7 +730,75 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         }
     }
     let budget = |key: &str| value(key).and_then(|v| crate::parse_budget_mb(&v).ok());
-    (stream.or_else(|| budget("stream_budget")), card.or_else(|| budget("card_budget")))
+    (stream, card.or_else(|| budget("card_budget")))
+}
+
+/// The title's settings file, beside which the menu keeps its own.
+fn settings_file(exe: &Path) -> Option<std::path::PathBuf> {
+    let cfg = larp_core::Config::load().ok()?;
+    let title_dir = exe.parent().unwrap_or(Path::new("."));
+    let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+    let title = larp_hle::runtime::Title::from_manifest(&manifest);
+    let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id)).ok()?;
+    Some(storage.with_file_name("settings.ini"))
+}
+
+/// Resolves the performance and memory options ([`crate::perfcfg`]) from
+/// the command line, the environment, the menu's file beside `settings`
+/// and the `options.ini` `LARP_OPTIONS_INI` names; sets the variables the
+/// layer reads for those the environment left, logs each value and where
+/// it came from, and gives the streamed memory budget.
+fn perf_choices(
+    settings: Option<&Path>,
+    stream: Option<crate::perfcfg::Stream>,
+    profile: Option<crate::perfcfg::Profile>,
+) -> crate::perfcfg::Stream {
+    use crate::perfcfg::{self, KEYS, Raw, Sources};
+    let mut cli = Raw::new();
+    if let Some(p) = profile {
+        cli.insert(perfcfg::PERF_PROFILE, p.name().to_owned());
+    }
+    if let Some(s) = stream {
+        let v = match s {
+            perfcfg::Stream::Title => "title".to_owned(),
+            perfcfg::Stream::Auto => "auto".to_owned(),
+            perfcfg::Stream::Mib(mb) => mb.to_string(),
+        };
+        cli.insert(perfcfg::STREAM_BUDGET, v);
+    }
+    let env = perfcfg::env_values(|var| std::env::var(var).ok());
+    let mut menu = Raw::new();
+    if let Some(settings) = settings {
+        for (key, _) in KEYS {
+            if let Some(v) = larp_hle::settings::menu_value(settings, key) {
+                menu.insert(key, v);
+            }
+        }
+    }
+    let ini_path = std::env::var_os("LARP_OPTIONS_INI").filter(|p| !p.is_empty()).map(std::path::PathBuf::from);
+    let ini = match &ini_path {
+        Some(path) => match std::fs::read_to_string(path) {
+            Ok(text) => perfcfg::ini_values(&text),
+            Err(e) => {
+                println!("perf           options.ini not read ({}: {e})", path.display());
+                Raw::new()
+            }
+        },
+        None => Raw::new(),
+    };
+    let resolved = perfcfg::resolve(&Sources { cli, env, menu, ini });
+    for (var, to) in perfcfg::to_set(&resolved) {
+        // SAFETY: at the start, before any thread of ours reads the environment.
+        unsafe { std::env::set_var(var, &to) };
+        // Not the user's own: the menu does not show it fixed, and a
+        // restart from the menu resolves it again.
+        larp_hle::settings::set_by_menu(var);
+    }
+    for line in perfcfg::lines(&resolved) {
+        println!("{line}");
+    }
+    larp_hle::settings::perf_effective_is(perfcfg::effective(&resolved));
+    resolved.stream.0
 }
 /// `LARP_TITLE_WATCHDOG=0`: the title's watchdog is told to quit. It ends
 /// the process when its heartbeat has not changed for 30 one-second ticks,

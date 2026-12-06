@@ -16,6 +16,7 @@ mod mips;
 mod mods;
 #[cfg(windows)]
 mod nvprofile;
+mod perfcfg;
 mod pieces;
 mod run;
 mod shader;
@@ -119,11 +120,18 @@ enum Command {
         #[arg(long, value_enum)]
         console: Option<Console>,
         /// The title's budget for streamed memory (texture levels and
-        /// geometry) in MB, in place of the one it sets for the console it
-        /// sees: for a card with less memory than that console. Lower
-        /// only; the title drops levels to fit.
-        #[arg(long, value_name = "MB", value_parser = parse_budget_mb)]
-        stream_budget: Option<u64>,
+        /// geometry): `title` (its own, the default), `auto` (a third of a
+        /// card under 10 GiB) or MB, in place of the one it sets for the
+        /// console it sees: for a card with less memory than that console.
+        /// Lower only; the title drops levels to fit.
+        #[arg(long, value_name = "title|auto|MB", value_parser = parse_stream_budget)]
+        stream_budget: Option<perfcfg::Stream>,
+        /// The performance profile: `stock`, `optimizado` or
+        /// `bajos-recursos`. Without it, `LARP_PERF_PROFILE`, the settings
+        /// menu's, then `options.ini`'s `perf_profile`. No profile changes
+        /// the picture.
+        #[arg(long, value_name = "PROFILE", value_parser = parse_perf_profile)]
+        perf_profile: Option<perfcfg::Profile>,
         /// The budget of the card's memory the layer goes by, in MB, in
         /// place of the system's where it is lower: for a card other
         /// programs share, or to run as a smaller card.
@@ -169,6 +177,15 @@ enum Console {
 }
 
 const MAX_BUDGET_MB: u64 = 1_048_576;
+
+fn parse_stream_budget(value: &str) -> Result<perfcfg::Stream, String> {
+    perfcfg::Stream::parse(value)
+        .ok_or_else(|| format!("stream budget must be title, auto or a positive integer in MB (1..={MAX_BUDGET_MB})"))
+}
+
+fn parse_perf_profile(value: &str) -> Result<perfcfg::Profile, String> {
+    perfcfg::Profile::parse(value).ok_or_else(|| "performance profile must be stock, optimizado or bajos-recursos".to_owned())
+}
 
 fn parse_budget_mb(value: &str) -> Result<u64, String> {
     let mb = value
@@ -228,12 +245,13 @@ fn main() -> Result<()> {
             execute,
             console,
             stream_budget,
+            perf_profile,
             card_budget,
             title_args,
         } => {
             // The start options chosen in the settings menu, where the
             // environment and the command line leave them.
-            let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
+            let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, perf_profile, card_budget);
             if execute {
                 // Before anything that can pull a mod in (see `host_name::apply`).
                 let host = host_name::apply();
@@ -302,6 +320,18 @@ mod tests {
             "1"
         ])
         .is_ok());
+    }
+
+    #[test]
+    fn run_takes_title_or_auto_budgets_and_a_performance_profile() {
+        for value in ["title", "AUTO", "3200"] {
+            assert!(Cli::try_parse_from(["larp", "run", "game.exe", "--stream-budget", value]).is_ok(), "{value}");
+        }
+        for profile in ["stock", "optimizado", "bajos-recursos", "low-resources"] {
+            assert!(Cli::try_parse_from(["larp", "run", "game.exe", "--perf-profile", profile]).is_ok(), "{profile}");
+        }
+        assert!(Cli::try_parse_from(["larp", "run", "game.exe", "--perf-profile", "turbo"]).is_err());
+        assert!(Cli::try_parse_from(["larp", "run", "game.exe", "--stream-budget", "lots"]).is_err());
     }
 }
 

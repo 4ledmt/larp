@@ -95,7 +95,15 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     ),
     (
         "look.tab.memory",
-        &[("look.section.memory", &["+stream_budget", "+card_budget", "*heap", "nvapi_cvv"])],
+        &[("look.section.memory", &["+card_budget", "*heap", "nvapi_cvv"])],
+    ),
+    (
+        "look.tab.performance",
+        &[
+            ("look.section.perf_profile", &["+perf_profile"]),
+            ("look.section.cpu", &["+submit_split", "+heap_span_cache", "+fast_bind"]),
+            ("look.section.residency", &["+drawn_pipeline_limit", "+stream_budget"]),
+        ],
     ),
     (
         "look.tab.upscaling",
@@ -698,6 +706,9 @@ fn view(s: &State) -> View {
             };
             if super::extra::fixed(i) {
                 notes.push(larp_core::i18n::format("look.start.fixed_by", &[&o.first.unwrap_or("")]));
+            }
+            if let Some((value, origin)) = super::extra::perf_effective(o.key) {
+                notes.push(larp_core::i18n::format("look.perf.now", &[&value, &origin]));
             }
             (
                 t(&format!("look.start.{}.label", o.key)).to_owned(),

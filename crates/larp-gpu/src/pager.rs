@@ -126,9 +126,28 @@ const CATEGORIES: usize = 10;
 
 /// Where the title keeps the allocator's lock and counters ([`install`]).
 static TITLE: OnceLock<Title> = OnceLock::new();
-/// The pool budget the launch asked for, in bytes; 0 for the title's own
+/// The pool budget the launch asked for, in bytes; 0 for none
 /// ([`install`], [`lower_budget`]).
 static ASKED: AtomicU64 = AtomicU64::new(0);
+/// With none asked for, whether a small card's budget is lowered to a
+/// third of its memory ([`StreamBudget::Auto`]).
+static AUTO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The streamed memory budget the launch chose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamBudget {
+    /// The title's own: nothing is lowered.
+    Title,
+    /// On a card under 10 GiB, a third of its memory ([`auto_stream_budget`]),
+    /// never below [`AUTO_LEAST`]; the title's own elsewhere.
+    Auto,
+    /// This many bytes, where it is below the title's.
+    Bytes(u64),
+}
+
+/// The least budget `auto` asks for: below it the title's own stays
+/// rather than streaming textures at a size the scenes were not tried at.
+const AUTO_LEAST: u64 = 1536 << 20;
 /// Whether a storage read the layer serves, not finished, writes `[at, at +
 /// len)` (`larp_hle` dstorage `destination_in_flight`).
 static IN_FLIGHT: OnceLock<fn(usize, usize) -> bool> = OnceLock::new();
@@ -159,10 +178,30 @@ pub(crate) fn in_arena(at: usize, len: usize) -> bool {
 /// title keeps its lock and counters, `in_flight` whether a storage read
 /// still writes a range, `budget` the pool budget the launch asked for in
 /// place of the title's ([`lower_budget`]). Call before the title runs.
-pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option<u64>) {
+pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: StreamBudget) {
     let _ = TITLE.set(title);
     let _ = IN_FLIGHT.set(in_flight);
-    ASKED.store(budget.unwrap_or(0), Relaxed);
+    let (asked, auto) = match budget {
+        StreamBudget::Title => (0, false),
+        StreamBudget::Auto => (0, true),
+        StreamBudget::Bytes(b) => (b, false),
+    };
+    ASKED.store(asked, Relaxed);
+    AUTO.store(auto, Relaxed);
+}
+
+/// The budget to lower the title's to (0: none) and what chose it, from
+/// the launch's choice, the process's card budget and the adapter's
+/// physical memory (either 0 when unknown).
+fn chosen_budget(budget: StreamBudget, process_budget: u64, physical: u64) -> (u64, &'static str) {
+    match budget {
+        StreamBudget::Title => (0, "title"),
+        StreamBudget::Bytes(b) => (b & !0xFFFF, "--stream-budget"),
+        StreamBudget::Auto => {
+            let auto = auto_stream_budget(0, process_budget, physical);
+            if auto < AUTO_LEAST { (0, "auto, below its least") } else { (auto, "auto for this card's memory") }
+        }
+    }
 }
 
 /// The pool budget to lower the title's to: the launch's own where it asked
@@ -212,11 +251,28 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
 /// the title's leaves the title's.
 fn lower_budget() {
     let asked = ASKED.load(Relaxed) & !0xFFFF;
-    let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
+    let budget = match (asked, AUTO.load(Relaxed)) {
+        (0, false) => StreamBudget::Title,
+        (0, true) => StreamBudget::Auto,
+        (b, _) => StreamBudget::Bytes(b),
+    };
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
     let process = crate::cardmem::figures().map_or(0, |f| f.budget);
-    let asked = auto_stream_budget(asked, process, physical);
+    let (asked, source) = chosen_budget(budget, process, physical);
     if asked == 0 {
+        let would = auto_stream_budget(0, process, physical);
+        match budget {
+            StreamBudget::Auto if would != 0 => tracing::warn!(
+                auto_mb = would >> 20,
+                least_mb = AUTO_LEAST >> 20,
+                "streamed memory: auto would ask for less than its least; the title's budget stays"
+            ),
+            StreamBudget::Title if would != 0 => tracing::info!(
+                auto_mb = would >> 20,
+                "streamed memory: the title's own budget stays (stream budget: title); `auto` would lower it on this card"
+            ),
+            _ => tracing::info!("streamed memory: the title's own budget stays"),
+        }
         return;
     }
     let t = title();
@@ -1097,5 +1153,21 @@ mod tests {
         assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30), 0);
         assert_eq!(auto_stream_budget(0, 0, 0), 0);
         assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
+    }
+
+    /// Only `auto` or a number lowers the title's budget: `title` never
+    /// does, `auto` keeps the title's where its third falls under its least
+    /// or the card's memory is not known.
+    #[test]
+    fn only_auto_or_a_number_lowers_the_titles_budget() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(chosen_budget(StreamBudget::Title, 8 << 30, 8 << 30).0, 0);
+        assert_eq!(chosen_budget(StreamBudget::Title, 6 << 30, 6 << 30).0, 0);
+        assert_eq!(chosen_budget(StreamBudget::Auto, 8 << 30, 8 << 30).0, ((8 << 30) / 3) & !0xFFFF);
+        assert_eq!(chosen_budget(StreamBudget::Auto, 16 << 30, 16 << 30).0, 0);
+        assert_eq!(chosen_budget(StreamBudget::Auto, 0, 8 << 30).0, 0);
+        assert_eq!(chosen_budget(StreamBudget::Auto, 4 << 30, 4 << 30).0, 0, "a third of 4 GiB is under the least");
+        assert_eq!(chosen_budget(StreamBudget::Bytes(3000 * MIB + 5), 16 << 30, 16 << 30).0, 3000 * MIB);
+        assert_eq!(chosen_budget(StreamBudget::Bytes(2500 * MIB), 0, 0).0, 2500 * MIB);
     }
 }

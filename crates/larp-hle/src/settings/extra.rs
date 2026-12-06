@@ -34,6 +34,9 @@ pub(super) struct Start {
 
 const OFF_ON: &[(&str, &str)] = &[("0", "menu.choice.off"), ("1", "menu.choice.on")];
 const ON_OFF: &[(&str, &str)] = &[("1", "menu.choice.on"), ("0", "menu.choice.off")];
+/// A performance switch: inherit (from `options.ini` and the profile), off, on.
+const INHERIT_OFF_ON: &[(&str, &str)] =
+    &[("", "look.perf.inherit"), ("0", "menu.choice.off"), ("1", "menu.choice.on")];
 
 /// Every start option, by its key in `LAYOUT` (`+key`).
 pub(super) const STARTS: &[Start] = &[
@@ -83,8 +86,48 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "stream_budget",
         store: Store::Menu,
-        values: &[("", "menu.value.default"), ("2000", "2000 MB"), ("3000", "3000 MB"), ("4000", "4000 MB"), ("5000", "5000 MB"), ("6000", "6000 MB")],
+        values: &[
+            ("", "look.perf.inherit"),
+            ("title", "look.stream.title"),
+            ("auto", "menu.choice.auto"),
+            ("2000", "2000 MB"),
+            ("2500", "2500 MB"),
+            ("3000", "3000 MB"),
+            ("3200", "3200 MB"),
+            ("3500", "3500 MB"),
+            ("4000", "4000 MB"),
+            ("5000", "5000 MB"),
+            ("6000", "6000 MB"),
+        ],
         first: Some("--stream-budget"),
+    },
+    Start {
+        key: "perf_profile",
+        store: Store::Menu,
+        values: &[
+            ("", "look.perf.inherit"),
+            ("stock", "look.perf_profile.stock"),
+            ("optimizado", "look.perf_profile.optimized"),
+            ("bajos-recursos", "look.perf_profile.low"),
+        ],
+        first: Some("LARP_PERF_PROFILE"),
+    },
+    Start { key: "submit_split", store: Store::Menu, values: INHERIT_OFF_ON, first: Some("LARP_SUBMIT_SPLIT") },
+    Start { key: "heap_span_cache", store: Store::Menu, values: INHERIT_OFF_ON, first: Some("LARP_HEAP_SPAN_CACHE") },
+    Start { key: "fast_bind", store: Store::Menu, values: INHERIT_OFF_ON, first: Some("LARP_FAST_BIND") },
+    Start {
+        key: "drawn_pipeline_limit",
+        store: Store::Menu,
+        values: &[
+            ("", "look.perf.inherit"),
+            ("0", "0"),
+            ("500", "500"),
+            ("1000", "1000"),
+            ("2000", "2000"),
+            ("4000", "4000"),
+            ("unlimited", "look.perf.unlimited"),
+        ],
+        first: Some("LARP_DRAWN_PIPELINE_LIMIT"),
     },
     Start {
         key: "card_budget",
@@ -203,6 +246,25 @@ pub(super) fn fixed(i: usize) -> bool {
 
 /// The variables `larp run` set from the menu's file (not fixed by the user).
 static SET_BY_MENU: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+/// The performance and memory options as `larp run` resolved them at this
+/// start: key, value and where it came from (`apps/larp` `perfcfg`).
+static PERF_EFFECTIVE: Mutex<Vec<(&'static str, String, &'static str)>> = Mutex::new(Vec::new());
+
+/// Notes the performance and memory options resolved at the start.
+pub fn perf_effective_is(effective: Vec<(&'static str, String, &'static str)>) {
+    *PERF_EFFECTIVE.lock().unwrap_or_else(|e| e.into_inner()) = effective;
+}
+
+/// The value and origin resolved at this start for a performance key.
+pub(super) fn perf_effective(key: &str) -> Option<(String, &'static str)> {
+    PERF_EFFECTIVE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(k, ..)| *k == key)
+        .map(|(_, v, o)| (v.clone(), *o))
+}
 
 /// Notes that `var` was set from the menu's file at the start.
 pub fn set_by_menu(var: &'static str) {
