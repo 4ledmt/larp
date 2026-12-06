@@ -13715,11 +13715,12 @@ impl Host {
                 let called = std::time::Instant::now();
                 // The present (and frame generation behind it) goes on the
                 // graphics queue: behind everything the emitter was asked.
-                crate::emit::drain();
-                if streamline {
-                    crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
-                }
-                presented(p.swap_chain.Present(0, present_flags()));
+                presented(crate::emit::present(|| {
+                    if streamline {
+                        crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
+                    }
+                    p.swap_chain.Present(0, present_flags())
+                }));
                 if streamline {
                     crate::slfg::after_present();
                 }

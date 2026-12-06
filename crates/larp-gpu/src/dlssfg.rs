@@ -1390,8 +1390,14 @@ impl Presenting {
 
     fn present(&self) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
-        // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
+        // Behind the list of ours that writes the buffer: with the
+        // emitter on (`crate::emit`) that list may still be in its line,
+        // and a present ahead of it gives the buffer to the screen before
+        // the list writes it (device removed, 0x887A002B).
+        crate::host::presented(crate::emit::present(|| {
+            // SAFETY: our swap chain, whose current buffer a list on the queue writes.
+            unsafe { self.swap_chain.Present(0, crate::host::present_flags()) }
+        }));
         PRESENTED.fetch_add(1, Relaxed);
     }
 
@@ -1935,6 +1941,14 @@ fn switch(
         generator.name(),
         wanted + 1
     );
+    if crate::perf_flags::submit_split() {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!(
+                "frame generation with the emitter thread (submit_split): each of its presents waits until the emitter has put every list asked before it on the graphics queue (said once)"
+            );
+        }
+    }
     wanted
 }
 

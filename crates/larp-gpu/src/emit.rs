@@ -17,6 +17,13 @@
 //! - Anything else that puts work on those queues (tile mappings, the swap
 //!   chain's present, the frame generation SDKs behind the present) calls
 //!   [`drain`] first: every operation asked for before it is on its queue.
+//!   Every swap chain present goes through [`present`], which does: a
+//!   present put on the queue ahead of the list that writes its buffer
+//!   hands that buffer to the screen first, and the list then writes a
+//!   buffer it no longer has the right to (the device is removed with
+//!   `DXGI_ERROR_ACCESS_DENIED`, 0x887A002B). Frame generation's own
+//!   presents (`crate::dlssfg`, from the title's present and the pacer)
+//!   are no exception.
 //! - A fence value is only known to the CPU as reached once the card has
 //!   run its signal, which it can only do once the emitter put it on the
 //!   queue: a CPU wait for a value signalled here waits for the emitter
@@ -316,6 +323,21 @@ pub(crate) fn drain() {
     }
 }
 
+/// A swap chain's present, made by `present`, behind every operation asked
+/// for before it (see the module): the lists that write its buffer are on
+/// the queue first. With the switch off, `present` is called at once.
+pub(crate) fn present<R>(present: impl FnOnce() -> R) -> R {
+    behind(on(), present)
+}
+
+/// `then`, once every item `line` was asked for before this call has run.
+fn behind<T: Send + 'static, R>(line: Option<&Fifo<T>>, then: impl FnOnce() -> R) -> R {
+    if let Some(line) = line {
+        line.drain();
+    }
+    then()
+}
+
 /// Operations asked for and not on their queues yet (0 with the switch
 /// off).
 #[allow(dead_code)]
@@ -458,6 +480,104 @@ mod tests {
         }
         line.drain();
         assert_eq!(*seen.lock().unwrap(), vec![0, 1, 2, 4, 5]);
+    }
+
+    /// The removal with 0x887A002B: frame generation put its list (which
+    /// writes the swap chain's buffer) in the line and presented at once,
+    /// so the present reached the queue ahead of the list. A present made
+    /// through `behind` comes after everything asked before it, from this
+    /// thread or another (the pacer presents while the title submits).
+    #[test]
+    fn a_present_goes_on_the_queue_behind_every_list_asked_before_it() {
+        #[derive(Debug, PartialEq, Clone, Copy)]
+        enum On {
+            List(u32),
+            Present(u32),
+        }
+        let queue = Arc::new(Mutex::new(Vec::new()));
+        let q = queue.clone();
+        let line = Arc::new(
+            Fifo::spawn("test-fifo", 64, move |n: u32| {
+                // A slow driver: the line is still busy when the present is asked.
+                std::thread::sleep(Duration::from_micros(300));
+                q.lock().unwrap().push(On::List(n));
+            })
+            .unwrap(),
+        );
+        let title = {
+            let line = line.clone();
+            std::thread::spawn(move || {
+                for n in 100..120 {
+                    line.push(n, |_| unreachable!());
+                }
+            })
+        };
+        for frame in 0..5u32 {
+            // Frame generation's list writes the buffer, then the present.
+            line.push(frame, |_| unreachable!());
+            let asked = line.shared.state.lock().unwrap().asked;
+            super::behind(Some(&*line), || {
+                let done = line.shared.state.lock().unwrap().done;
+                assert!(done >= asked, "present {frame} ahead of {} lists asked before it", asked - done);
+                queue.lock().unwrap().push(On::Present(frame));
+            });
+        }
+        title.join().unwrap();
+        line.drain();
+        let queue = queue.lock().unwrap();
+        for frame in 0..5u32 {
+            let list = queue.iter().position(|o| *o == On::List(frame)).unwrap();
+            let present = queue.iter().position(|o| *o == On::Present(frame)).unwrap();
+            assert!(list < present, "frame {frame}: present at {present}, its list at {list}: {queue:?}");
+        }
+    }
+
+    #[test]
+    fn without_a_line_a_present_is_made_at_once() {
+        let made = super::behind(None::<&Fifo<u32>>, || 7);
+        assert_eq!(made, 7);
+    }
+
+    /// Every swap chain present of the crate goes through `emit::present`:
+    /// a bare one would again put a present on the queue ahead of the
+    /// lists still in the line.
+    #[test]
+    fn every_present_in_the_crate_goes_behind_the_line() {
+        fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    files(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut all = Vec::new();
+        files(&src, &mut all);
+        let mut bare = Vec::new();
+        let mut found = 0;
+        for path in all {
+            if path.file_name().is_some_and(|n| n == "emit.rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            let lines: Vec<&str> = text.lines().collect();
+            for (i, line) in lines.iter().enumerate() {
+                let code = line.split("//").next().unwrap_or("");
+                if !(code.contains(".Present(") || code.contains(".Present1(")) {
+                    continue;
+                }
+                found += 1;
+                let from = i.saturating_sub(8);
+                if !lines[from..=i].iter().any(|l| l.contains("crate::emit::present(")) {
+                    bare.push(format!("{}:{}", path.display(), i + 1));
+                }
+            }
+        }
+        assert!(found >= 2, "the host's and frame generation's presents were not found");
+        assert!(bare.is_empty(), "presents not made through crate::emit::present: {bare:?}");
     }
 
     #[test]
