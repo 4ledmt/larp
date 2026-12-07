@@ -4,11 +4,15 @@
 //! 1. Whether an NVIDIA GPU still has the default 512 MiB shader heap (`0x001ABC0F`),
 //!    which can cause `0x887A0005` Device Lost crashes.
 //! 2. Whether desktop RAM is running below its SMBIOS rated speed (XMP/EXPO off).
+//! 3. When no graphics or startup settings have been customised yet, suggests
+//!    `larp.exe auto-config --apply` with the detected hardware profile.
 //!
 //! Set `LARP_NO_ADVISOR=1` to silence.
 
+use std::path::Path;
+
 #[cfg(windows)]
-pub fn check(heap: Option<Option<u32>>) {
+pub fn check(heap: Option<Option<u32>>, exe: &Path) {
     if std::env::var("LARP_NO_ADVISOR").is_ok_and(|v| v.trim() == "1") {
         return;
     }
@@ -25,10 +29,32 @@ pub fn check(heap: Option<Option<u32>>) {
     if let Some((configured, rated)) = check_ram_below_rated() {
         eprintln!("{}", larp_core::i18n::format("advisor.ram_below_rated", &[&configured, &rated]));
     }
+
+    // 3. First-run hardware auto-config hint (only when settings are still at defaults)
+    if let Ok(cfg) = larp_core::Config::load() {
+        let title_dir = exe.parent().unwrap_or(Path::new("."));
+        let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+        let title = larp_hle::runtime::Title::from_manifest(&manifest);
+        let settings = cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini");
+        if crate::autoconfig::is_unconfigured(&settings) {
+            let hw = crate::autoconfig::detect_hardware_dxgi();
+            if hw.gpu_detected {
+                let rec = crate::autoconfig::recommend_for_hardware(&hw, None);
+                let vram_gib = format!("{:.1}", hw.vram_mib as f64 / 1024.0);
+                eprintln!(
+                    "{}",
+                    larp_core::i18n::format(
+                        "advisor.auto_config_hint",
+                        &[&hw.gpu_name, &vram_gib, &rec.tier.label()],
+                    )
+                );
+            }
+        }
+    }
 }
 
 #[cfg(not(windows))]
-pub fn check(_heap: Option<Option<u32>>) {}
+pub fn check(_heap: Option<Option<u32>>, _exe: &Path) {}
 
 /// Reads SMBIOS Type 17 (Memory Device) tables via `GetSystemFirmwareTable('RSMB', 0)`.
 /// Returns `Some((configured_mts, rated_mts))` if any populated DIMM is running

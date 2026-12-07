@@ -5,6 +5,7 @@
 
 mod advisor;
 mod agility;
+mod autoconfig;
 mod census;
 mod copyback;
 mod heap_events;
@@ -166,6 +167,30 @@ enum Command {
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
     Config,
+    /// Detect PC hardware (GPU, VRAM, RAM, CPU) and preview or apply optimal
+    /// settings (`low` / `mid` / `high` / `ultra`) with automatic `.bak` backups.
+    AutoConfig {
+        /// Apply the recommended settings to `settings.ini`, `menu_style.ini`,
+        /// and `options.ini` (if present), saving `.bak` backups first.
+        #[arg(long, conflicts_with = "revert")]
+        apply: bool,
+        /// Restore the `.bak` backups saved by `--apply`, or reset
+        /// auto-configured keys back to `default`.
+        #[arg(long, conflicts_with_all = ["apply", "tier"])]
+        revert: bool,
+        /// Override the auto-detected hardware tier.
+        #[arg(long, value_enum)]
+        tier: Option<autoconfig::Tier>,
+        /// Emit the hardware summary and recommendation as JSON.
+        #[arg(long)]
+        json: bool,
+        /// Explicit path to `settings.ini` (overrides automatic data-dir lookup).
+        #[arg(long, value_name = "PATH")]
+        settings: Option<PathBuf>,
+        /// Explicit path to `options.ini` (only updated when present or passed).
+        #[arg(long, value_name = "PATH")]
+        options: Option<PathBuf>,
+    },
     /// Bundle the latest logs and settings into a ZIP. Review it for personal information before sharing.
     ZipLogs,
     /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
@@ -277,7 +302,7 @@ fn main() -> Result<()> {
             // environment and the command line leave them.
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
             if let Some(host) = host {
-                advisor::check(heap);
+                advisor::check(heap, &exe);
                 mods::load_all(host);
             }
             run::run(
@@ -292,6 +317,14 @@ fn main() -> Result<()> {
             )
         }
         Command::Config => show_config(),
+        Command::AutoConfig {
+            apply,
+            revert,
+            tier,
+            json,
+            settings,
+            options,
+        } => autoconfig::run(apply, revert, tier, json, settings, options),
         Command::ZipLogs => ziplogs::run(),
         #[cfg(windows)]
         Command::NvProfile { mb, remove, exes } => {
@@ -363,6 +396,16 @@ mod tests {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         assert_eq!(describe_game_dir(Some(dir)), dir.display().to_string());
         assert!(describe_game_dir(Some(&dir.join("Cargo.toml"))).contains("expected a directory"));
+    }
+
+    #[test]
+    fn auto_config_cli_flags_validate_combinations() {
+        assert!(Cli::try_parse_from(["larp", "auto-config"]).is_ok());
+        assert!(Cli::try_parse_from(["larp", "auto-config", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["larp", "auto-config", "--apply", "--tier", "mid"]).is_ok());
+        assert!(Cli::try_parse_from(["larp", "auto-config", "--revert"]).is_ok());
+        assert!(Cli::try_parse_from(["larp", "auto-config", "--apply", "--revert"]).is_err());
+        assert!(Cli::try_parse_from(["larp", "auto-config", "--revert", "--tier", "high"]).is_err());
     }
 }
 

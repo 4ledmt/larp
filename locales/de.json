@@ -9,6 +9,7 @@
         "de-LU"
     ],
     "messages": {
+        "advisor.auto_config_hint": "[advisor] Erkannt: {0} ({1} GiB VRAM) -> empfohlenes Profil: {2}. Führe `larp.exe auto-config --apply` zur automatischen Einrichtung aus.",
         "advisor.nv_heap_fix": "[advisor] Einmalig in einer Administrator-PowerShell beheben: larp.exe nv-profile --mb 2048",
         "advisor.nv_heap_warn": "[advisor] Der NVIDIA-Shader-Heap steht auf Standard 512 MiB (kann 0x887A0005 Device-Lost-Abstürze auslösen).",
         "advisor.ram_below_rated": "[advisor] Desktop-RAM läuft mit {0} MT/s (Nennwert {1} MT/s — XMP/EXPO ist im BIOS offenbar aus).",

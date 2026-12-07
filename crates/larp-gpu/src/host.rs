@@ -3245,76 +3245,39 @@ fn create() -> windows::core::Result<Host> {
     }
 }
 
+/// Creates a D3D12 FL12.0 device on `adapter` and verifies enhanced barriers.
+/// Shared between [`create_host_device`] and [`crate::hardware::detect_primary_adapter`].
+pub(crate) unsafe fn try_create_eligible_device(adapter: &IDXGIAdapter1) -> windows::core::Result<ID3D12Device> {
+    let mut candidate: Option<ID3D12Device> = None;
+    let dev = unsafe { D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut candidate) }
+        .and_then(|()| candidate.ok_or_else(windows::core::Error::empty))?;
+    enhanced_barriers(&dev)?;
+    Ok(dev)
+}
+
 /// Selects the first high-performance hardware D3D12 adapter that supports
 /// enhanced barriers (`#852`), so hybrid-GPU laptops do not stall on an iGPU
 /// that lacks `D3D12_OPTIONS12.EnhancedBarriersSupported`. Falls back to the
 /// default adapter if `IDXGIFactory6` enumeration yields none.
 unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
     let mut last_err: Option<windows::core::Error> = None;
-    if let Ok(factory) = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) } {
-        let mut idx = 0u32;
-        while let Ok(adapter) = unsafe {
-            factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
-        } {
-            idx += 1;
-            let desc = unsafe { adapter.GetDesc1() }.ok();
-            if let Some(ref d) = desc
-                && (d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0
-            {
-                continue;
+    if let Some(dev) = crate::hardware::pick_high_performance_adapter(|idx, adapter, desc| {
+        let name = desc.as_ref().map(crate::hardware::adapter_description_name).unwrap_or_else(|| format!("adapter #{}", idx + 1));
+        let (vendor, vram_mb) = desc.as_ref().map_or((0, 0), |d| (d.VendorId, d.DedicatedVideoMemory >> 20));
+        match unsafe { try_create_eligible_device(&adapter) } {
+            Ok(dev) => {
+                crate::mfg::set_device_adapter(desc.as_ref().map_or_else(|| unsafe { dev.GetAdapterLuid() }, |d| d.AdapterLuid));
+                tracing::info!(adapter = %name, vendor = format_args!("{vendor:#06x}"), vram_mb, "host device: selected high-performance adapter");
+                Some(dev)
             }
-            let name = desc
-                .as_ref()
-                .map(|d| {
-                    let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
-                    String::from_utf16_lossy(&d.Description[..end])
-                })
-                .unwrap_or_else(|| format!("adapter #{idx}"));
-            let vendor = desc.as_ref().map_or(0, |d| d.VendorId);
-            let vram_mb = desc.as_ref().map_or(0, |d| d.DedicatedVideoMemory >> 20);
-            let mut candidate: Option<ID3D12Device> = None;
-            let created = unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut candidate) }
-                .and_then(|()| candidate.ok_or_else(windows::core::Error::empty));
-            match created {
-                Ok(dev) => match enhanced_barriers(&dev) {
-                    Ok(()) => {
-                        if let Some(ref d) = desc {
-                            crate::mfg::set_device_adapter(d.AdapterLuid);
-                        } else {
-                            // SAFETY: live D3D12 device.
-                            crate::mfg::set_device_adapter(unsafe { dev.GetAdapterLuid() });
-                        }
-                        tracing::info!(
-                            adapter = %name,
-                            vendor = format_args!("{vendor:#06x}"),
-                            vram_mb,
-                            "host device: selected high-performance adapter"
-                        );
-                        return Ok(dev);
-                    }
-                    Err(e) => {
-                        tracing::info!(
-                            adapter = %name,
-                            vendor = format_args!("{vendor:#06x}"),
-                            vram_mb,
-                            error = %e,
-                            "host device: skipping adapter without enhanced barriers"
-                        );
-                        last_err = Some(e);
-                    }
-                },
-                Err(e) => {
-                    tracing::info!(
-                        adapter = %name,
-                        vendor = format_args!("{vendor:#06x}"),
-                        vram_mb,
-                        error = %e,
-                        "host device: skipping adapter (D3D12CreateDevice failed)"
-                    );
-                    last_err = Some(e);
-                }
+            Err(e) => {
+                tracing::info!(adapter = %name, vendor = format_args!("{vendor:#06x}"), vram_mb, error = %e, "host device: skipping ineligible adapter");
+                last_err = Some(e);
+                None
             }
         }
+    }) {
+        return Ok(dev);
     }
     let mut device: Option<ID3D12Device> = None;
     unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.map_err(|e| last_err.clone().unwrap_or(e))?;

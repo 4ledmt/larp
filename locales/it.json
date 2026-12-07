@@ -6,6 +6,7 @@
         "it-CH"
     ],
     "messages": {
+        "advisor.auto_config_hint": "[advisor] Rilevata {0} ({1} GiB VRAM) -> profilo consigliato: {2}. Esegui `larp.exe auto-config --apply` per configurare automaticamente.",
         "advisor.nv_heap_fix": "[advisor] Correggilo una volta da un PowerShell come amministratore: larp.exe nv-profile --mb 2048",
         "advisor.nv_heap_warn": "[advisor] La memoria shader di NVIDIA è al valore predefinito di 512 MiB (può causare crash 0x887A0005 Device Lost).",
         "advisor.ram_below_rated": "[advisor] La RAM del desktop funziona a {0} MT/s (nominali {1} MT/s: XMP/EXPO sembra disattivato nel BIOS).",

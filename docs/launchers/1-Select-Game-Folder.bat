@@ -12,6 +12,13 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -Command "Add-Type -Assem
 if errorlevel 1 (
     echo.
     echo You can also create game-dir.txt manually in this folder with the full path to the game folder.
+) else if exist "%LARP_ROOT%\bin\larp.exe" (
+    echo.
+    choice /C YN /N /M "Apply recommended settings for this PC now (larp auto-config --apply)? [Y/N] "
+    if not errorlevel 2 (
+        echo.
+        "%LARP_ROOT%\bin\larp.exe" auto-config --apply
+    )
 )
 echo.
 pause

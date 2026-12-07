@@ -451,6 +451,62 @@ pub fn menu_value(settings: &Path, key: &str) -> Option<String> {
     menu_values(settings).remove(key)
 }
 
+/// Current `[picture]` key values from `settings.ini` (empty map if absent).
+pub fn read_picture_values(path: &Path) -> std::collections::BTreeMap<String, String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return std::collections::BTreeMap::new();
+    };
+    file::File::parse(&text)
+        .entries()
+        .filter(|e| SETTINGS.iter().any(|s| s.page == larp_game::settings::Page::Picture && s.key == e.key))
+        .map(|e| (e.key.to_owned(), e.value.to_owned()))
+        .collect()
+}
+
+/// Updates tested `[picture]` keys in `settings.ini`, preserving comments and untouched keys.
+pub fn update_picture_settings(path: &Path, updates: &[(&str, &str)]) -> std::io::Result<()> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => file::default_text(),
+        Err(e) => return Err(e),
+    };
+    let mut file = file::File::parse(&text);
+    for &(key, value) in updates {
+        let valid = SETTINGS
+            .iter()
+            .find(|s| s.page == larp_game::settings::Page::Picture && s.key == key)
+            .is_some_and(|s| parse(s, value).is_some());
+        if !valid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("unsupported picture setting `{key} = {value}`"),
+            ));
+        }
+        file.set(key, value, larp_game::settings::Page::Picture);
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    save(path, &file.text())
+}
+
+/// Updates keys in `menu_style.ini` beside `settings` (`None` removes the key).
+pub fn update_menu_values(settings: &Path, updates: &[(&str, Option<&str>)]) -> std::io::Result<()> {
+    let mut map = menu_values(settings);
+    for &(key, value) in updates {
+        match value {
+            Some(v) => { map.insert(key.to_owned(), v.to_owned()); }
+            None => { map.remove(key); }
+        }
+    }
+    let menu = menu_path(settings);
+    if let Some(parent) = menu.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let text: String = map.iter().map(|(k, v)| format!("{k} = {v}\n")).collect();
+    save(&menu, &text)
+}
+
 /// The settings file's keys that are the layer's own and no option of the
 /// menu: `larp run` reads them before the title starts ([`layer_value`]).
 pub const LAYER_KEYS: &[&str] = &["pipeline_cache_dir", "keep_graphics_pipelines"];

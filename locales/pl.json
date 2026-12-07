@@ -5,6 +5,7 @@
         "pl-PL"
     ],
     "messages": {
+        "advisor.auto_config_hint": "[advisor] Wykryto {0} ({1} GiB VRAM) -> zalecany profil: {2}. Uruchom `larp.exe auto-config --apply`, aby skonfigurować automatycznie.",
         "advisor.nv_heap_fix": "[advisor] Napraw jednorazowo w PowerShell uruchomionym jako administrator: larp.exe nv-profile --mb 2048",
         "advisor.nv_heap_warn": "[advisor] Sterta shaderów NVIDIA ma domyślne 512 MiB (może powodować awarie 0x887A0005 Device Lost).",
         "advisor.ram_below_rated": "[advisor] Pamięć RAM działa z prędkością {0} MT/s (znamionowa {1} MT/s — XMP/EXPO w BIOS-ie wygląda na wyłączone).",

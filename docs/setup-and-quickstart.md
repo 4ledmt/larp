@@ -67,7 +67,15 @@ Since **v1.1.8 (#852)**, `larp.exe` automatically prefers high-performance hardw
 2. Click **Add desktop app** and select `Larp\bin\larp.exe`.
 3. Set GPU preference to **High Performance** (your dedicated RTX / Radeon GPU).
 
-### Step 4 — Choose `series-s.cmd` or `series-x.cmd` by VRAM
+### Step 4 — Choose `series-s.cmd` or `series-x.cmd` by VRAM (or auto-configure)
+
+To automatically detect your GPU, VRAM, RAM, and CPU threads and preview or apply the recommended profile (`Low` / `Mid` / `High` / `Ultra`) with automatic `.bak` backups:
+
+```powershell
+& "C:\path\to\Larp\bin\larp.exe" auto-config            # dry-run preview (add --json for JSON)
+& "C:\path\to\Larp\bin\larp.exe" auto-config --apply    # writes settings.ini, menu_style.ini, options.ini (if present)
+& "C:\path\to\Larp\bin\larp.exe" auto-config --revert   # restores .bak backups, removes generated files, or resets to default
+```
 
 | GPU VRAM | Recommended Launcher | Recommended `options.ini` | Recommended `F10` Menu Settings |
 |---|---|---|---|

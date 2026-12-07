@@ -9,6 +9,7 @@
         "fr-LU"
     ],
     "messages": {
+        "advisor.auto_config_hint": "[advisor] Détecté : {0} ({1} Gio VRAM) -> profil recommandé : {2}. Exécutez `larp.exe auto-config --apply` pour configurer automatiquement.",
         "advisor.nv_heap_fix": "[advisor] Corrigez une fois depuis PowerShell administrateur : larp.exe nv-profile --mb 2048",
         "advisor.nv_heap_warn": "[advisor] Le tas de shaders NVIDIA est à 512 Mio par défaut (risque de plantage Device Lost 0x887A0005).",
         "advisor.ram_below_rated": "[advisor] La RAM fonctionne à {0} MT/s (nominale {1} MT/s — XMP/EXPO semble désactivé dans le BIOS).",
