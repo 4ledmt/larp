@@ -126,9 +126,34 @@ const CATEGORIES: usize = 10;
 
 /// Where the title keeps the allocator's lock and counters ([`install`]).
 static TITLE: OnceLock<Title> = OnceLock::new();
-/// The pool budget the launch asked for, in bytes; 0 for the title's own
+/// The pool budget the launch asked for, in bytes, when [`MODE`] is [`MODE_BYTES`]
 /// ([`install`], [`lower_budget`]).
 static ASKED: AtomicU64 = AtomicU64::new(0);
+/// Which [`StreamBudget`] mode the launch chose ([`install`], [`lower_budget`]).
+static MODE: AtomicU8 = AtomicU8::new(MODE_AUTO);
+const MODE_AUTO: u8 = 0;
+const MODE_TITLE: u8 = 1;
+const MODE_BYTES: u8 = 2;
+
+/// The streamed memory budget the launch chose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StreamBudget {
+    /// Default: on a card under 10 GiB, a third of the smaller of its
+    /// dedicated memory and the process's card budget, floored at
+    /// `min(AUTO_LEAST, limit / 2)` (64 KiB aligned); the title's own elsewhere.
+    #[default]
+    Auto,
+    /// Explicit opt-out: keep the title's own budget without lowering.
+    Title,
+    /// Explicit cap in bytes, applied where it is below the title's.
+    Bytes(u64),
+}
+
+/// Target minimum automatic stream budget for `< 10 GiB` cards (`1536 MiB`),
+/// capped at half of `min(process_budget, physical)` so the floor never
+/// crowds out the title's other memory or the layer's heaps on small or
+/// heavily constrained budgets.
+const AUTO_LEAST: u64 = 1536 << 20;
 /// Whether a storage read the layer serves, not finished, writes `[at, at +
 /// len)` (`larp_hle` dstorage `destination_in_flight`).
 static IN_FLIGHT: OnceLock<fn(usize, usize) -> bool> = OnceLock::new();
@@ -157,34 +182,175 @@ pub(crate) fn in_arena(at: usize, len: usize) -> bool {
 
 /// The front end replaced the pager's entry points; `title` is where the
 /// title keeps its lock and counters, `in_flight` whether a storage read
-/// still writes a range, `budget` the pool budget the launch asked for in
+/// still writes a range, `budget` the pool budget mode the launch chose in
 /// place of the title's ([`lower_budget`]). Call before the title runs.
-pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option<u64>) {
+pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: StreamBudget) {
     let _ = TITLE.set(title);
     let _ = IN_FLIGHT.set(in_flight);
-    ASKED.store(budget.unwrap_or(0), Relaxed);
+    let (mode, asked) = match budget {
+        StreamBudget::Auto => (MODE_AUTO, 0),
+        StreamBudget::Title => (MODE_TITLE, 0),
+        StreamBudget::Bytes(b) => (MODE_BYTES, b),
+    };
+    ASKED.store(asked, Relaxed);
+    MODE.store(mode, Relaxed);
 }
 
-/// The pool budget to lower the title's to: the launch's own where it asked
-/// for one, else — on a card whose dedicated memory is under 10 GiB — a
-/// third of the smaller of that and the process's current card budget,
-/// else none (the title's stands). The classification is by the adapter's
-/// physical memory, not the process budget (which moves with other
-/// processes and `--card-budget`): a large card under pressure is not a
-/// small card. The title's budgets are sized for a console's memory and
-/// it asks the system nothing, so on an 8 GB card the unasked-for budget
-/// streams past what the card can hold beside the title's other memory
-/// and the layer's own heaps; a third leaves that memory its room while
-/// staying near the 2500 MB the setup guide recommends there.
-/// [`lower_budget`] still only ever lowers.
-fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
-    if asked != 0 {
-        return asked;
+/// Unclamped one-third share and effective floor for `StreamBudget::Auto` on a
+/// card under 10 GiB (`(0, 0)` when at/above 10 GiB or either figure is 0).
+fn auto_budget_parts(process_budget: u64, physical: u64) -> (u64, u64) {
+    if physical == 0 || physical >= (10 << 30) || process_budget == 0 {
+        return (0, 0);
     }
-    if physical == 0 || physical >= (10 << 30) {
+    let limit = process_budget.min(physical) & !0xFFFF;
+    let third = (limit / 3) & !0xFFFF;
+    // Leave at least half of the smaller live limit for the title's other
+    // memory and the layer's heaps.
+    let effective_floor = (AUTO_LEAST.min(limit / 2)) & !0xFFFF;
+    (third, effective_floor)
+}
+
+/// Automatic stream pool budget on a card whose dedicated memory is under
+/// 10 GiB: a third of `limit = min(process_budget, physical) & !0xFFFF`,
+/// floored at `min(AUTO_LEAST, limit / 2) & !0xFFFF`, or `0` on `>= 10 GiB`
+/// cards or when either figure is `0`.
+///
+/// The classification is by the adapter's physical memory, not the process
+/// budget (which moves with other processes and `--card-budget`): a large
+/// card under pressure is not a small card. On `< 10 GiB` cards, a third
+/// leaves room for the title's non-streamed memory and the layer's heaps
+/// while staying near the 2500 MB setup recommendation on 8 GB cards; the
+/// capped floor prevents 6 GB or pressured cards from starving streamed
+/// textures and models below 1536 MiB whenever `limit >= 3 GiB`, while
+/// scaling down to `limit / 2` below 3 GiB so the result is always `0` or
+/// `<= min(process_budget, physical)`.
+fn auto_stream_budget(process_budget: u64, physical: u64) -> u64 {
+    let (third, effective_floor) = auto_budget_parts(process_budget, physical);
+    if third == 0 && effective_floor == 0 {
         return 0;
     }
-    (process_budget.min(physical) / 3) & !0xFFFF
+    third.max(effective_floor)
+}
+
+/// Resolution of a [`StreamBudget`] against the process's card budget and the
+/// adapter's physical memory (either 0 when unknown).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChosenBudget {
+    /// Target pool budget in bytes (64 KiB aligned), or `0` to keep the title's own.
+    bytes: u64,
+    /// `BUDGET_*` origin stored in [`BUDGET_FROM`] when lowering succeeds.
+    from: u8,
+    /// Human-readable label for log lines.
+    source: &'static str,
+    /// Set to `(third, effective_floor)` when `Auto` raised a low one-third
+    /// share up to `effective_floor`.
+    floored: Option<(u64, u64)>,
+}
+
+fn chosen_budget(budget: StreamBudget, process_budget: u64, physical: u64) -> ChosenBudget {
+    match budget {
+        StreamBudget::Title => ChosenBudget {
+            bytes: 0,
+            from: BUDGET_TITLES,
+            source: "title",
+            floored: None,
+        },
+        StreamBudget::Bytes(b) => {
+            let aligned = b & !0xFFFF;
+            ChosenBudget {
+                bytes: aligned,
+                from: if aligned != 0 { BUDGET_ASKED } else { BUDGET_TITLES },
+                source: "--stream-budget",
+                floored: None,
+            }
+        }
+        StreamBudget::Auto => {
+            let (third, effective_floor) = auto_budget_parts(process_budget, physical);
+            let bytes = third.max(effective_floor);
+            if bytes == 0 {
+                ChosenBudget {
+                    bytes: 0,
+                    from: BUDGET_TITLES,
+                    source: "the title's own",
+                    floored: None,
+                }
+            } else if third < effective_floor {
+                ChosenBudget {
+                    bytes,
+                    from: BUDGET_AUTO,
+                    source: "auto floor for this card's memory",
+                    floored: Some((third, effective_floor)),
+                }
+            } else {
+                ChosenBudget {
+                    bytes,
+                    from: BUDGET_AUTO,
+                    source: "auto for this card's memory",
+                    floored: None,
+                }
+            }
+        }
+    }
+}
+
+/// Outcome of comparing a [`StreamBudget`] against the title's own pool budget
+/// (`own`) and the live DXGI `process` budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BudgetDecision {
+    /// Keep the title's own budget silently (e.g. `Auto` on a `>= 10 GiB` card
+    /// or when card memory is unknown).
+    KeepSilent,
+    /// `--stream-budget title` kept `own`, which exceeds the process's DXGI
+    /// budget (`process > 0 && own > process`).
+    KeepTitleExceedsProcess { own: u64, process: u64, auto: u64 },
+    /// `--stream-budget title` kept `own`, and `Auto` would have lowered it
+    /// (`auto > 0 && auto < own`).
+    KeepTitleAutoWouldLower { own: u64, auto: u64 },
+    /// `--stream-budget title` kept `own`, and `Auto` would not have lowered it.
+    KeepTitle { own: u64 },
+    /// A target budget was chosen (`Auto` or `--stream-budget <MB>`), but `own`
+    /// is `0` or already at/below it: no lowering or floor clamp occurs.
+    KeepAlreadyWithin { asked: u64, own: u64, source: &'static str },
+    /// Lower the title's pool budget from `own` to `asked` (`asked < own`),
+    /// scaling category budgets proportionally.
+    Lower {
+        asked: u64,
+        from: u8,
+        source: &'static str,
+        /// `Some((third, effective_floor))` only when `Auto` raised `third` up
+        /// to `effective_floor` and actually lowers `own`.
+        floored: Option<(u64, u64)>,
+    },
+}
+
+fn plan_budget_lowering(budget: StreamBudget, own: u64, process: u64, physical: u64) -> BudgetDecision {
+    let chosen = chosen_budget(budget, process, physical);
+    if chosen.bytes == 0 {
+        if matches!(budget, StreamBudget::Title) {
+            let auto = auto_stream_budget(process, physical);
+            if process > 0 && own > process {
+                return BudgetDecision::KeepTitleExceedsProcess { own, process, auto };
+            }
+            if auto > 0 && auto < own {
+                return BudgetDecision::KeepTitleAutoWouldLower { own, auto };
+            }
+            return BudgetDecision::KeepTitle { own };
+        }
+        return BudgetDecision::KeepSilent;
+    }
+    if own == 0 || chosen.bytes >= own {
+        return BudgetDecision::KeepAlreadyWithin {
+            asked: chosen.bytes,
+            own,
+            source: chosen.source,
+        };
+    }
+    BudgetDecision::Lower {
+        asked: chosen.bytes,
+        from: chosen.from,
+        source: chosen.source,
+        floored: chosen.floored,
+    }
 }
 
 /// Where the title's pool budget came from: [`BUDGET_TITLES`] until
@@ -205,9 +371,10 @@ fn budget_from(from: u8) -> &'static str {
 
 /// The budget the launch asked for (`larp run --stream-budget`) takes
 /// the place of the title's, with the category budgets lowered in its
-/// ratio. Where the launch asked for none and the adapter's dedicated
+/// ratio. Where the launch chose `auto` and the adapter's dedicated
 /// memory is under 10 GiB, a third of the smaller of that and the
-/// process's card budget is asked for instead ([`auto_stream_budget`]).
+/// process's card budget — floored at `min(AUTO_LEAST, limit / 2)` —
+/// is used instead ([`auto_stream_budget`]).
 ///
 /// The title's budgets are constants its graphics init sets by the console
 /// it sees (`xmem_set_stream_budgets`: the pool's and one for each
@@ -224,29 +391,83 @@ fn budget_from(from: u8) -> &'static str {
 /// after it has set the budgets and has read the pool's for nothing but
 /// that call's arguments, and no hand-out comes before it. A budget is a
 /// multiple of 64 KiB, as the title counts its use (a small page is
-/// refused where the use equals the budget). Only lower: one at or above
-/// the title's leaves the title's.
+/// refused where the use equals the budget). A chosen target at or above
+/// the title's own budget leaves the title's budget untouched.
 fn lower_budget() {
-    let asked = ASKED.load(Relaxed) & !0xFFFF;
-    let from = if asked != 0 { BUDGET_ASKED } else { BUDGET_AUTO };
-    let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
+    let budget = match MODE.load(Relaxed) {
+        MODE_TITLE => StreamBudget::Title,
+        MODE_BYTES => StreamBudget::Bytes(ASKED.load(Relaxed)),
+        _ => StreamBudget::Auto,
+    };
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
     let process = crate::cardmem::figures().map_or(0, |f| f.budget);
-    let asked = auto_stream_budget(asked, process, physical);
-    if asked == 0 {
-        return;
-    }
     let t = title();
     // SAFETY: the title's pool budget, eight bytes in its mapped image.
     let own = unsafe { (t.budget as *const u64).read_volatile() };
-    if own == 0 || asked >= own {
+    let (asked, from, source, floored) = match plan_budget_lowering(budget, own, process, physical) {
+        BudgetDecision::KeepSilent => return,
+        BudgetDecision::KeepTitleExceedsProcess { own, process, auto } => {
+            if auto > 0 && auto < own {
+                tracing::warn!(
+                    title_mb = own >> 20,
+                    process_budget_mb = process >> 20,
+                    auto_mb = auto >> 20,
+                    "streamed memory: keeping the title's own budget ({} MB, --stream-budget title), which exceeds the process's DXGI card budget ({} MB); auto would lower it to {} MB",
+                    own >> 20,
+                    process >> 20,
+                    auto >> 20,
+                );
+            } else {
+                tracing::warn!(
+                    title_mb = own >> 20,
+                    process_budget_mb = process >> 20,
+                    "streamed memory: keeping the title's own budget ({} MB, --stream-budget title), which exceeds the process's DXGI card budget ({} MB)",
+                    own >> 20,
+                    process >> 20,
+                );
+            }
+            return;
+        }
+        BudgetDecision::KeepTitleAutoWouldLower { own, auto } => {
+            tracing::info!(
+                title_mb = own >> 20,
+                auto_mb = auto >> 20,
+                "streamed memory: keeping the title's own budget ({} MB, --stream-budget title); auto would lower it to {} MB on this card",
+                own >> 20,
+                auto >> 20,
+            );
+            return;
+        }
+        BudgetDecision::KeepTitle { own } => {
+            tracing::info!(
+                title_mb = own >> 20,
+                "streamed memory: keeping the title's own budget ({} MB, --stream-budget title)",
+                own >> 20,
+            );
+            return;
+        }
+        BudgetDecision::KeepAlreadyWithin { asked, own, source } => {
+            tracing::warn!(
+                asked_mb = asked >> 20,
+                title_mb = own >> 20,
+                "streamed memory: the budget asked for ({}) is not below the title's, which stays",
+                source
+            );
+            return;
+        }
+        BudgetDecision::Lower { asked, from, source, floored } => (asked, from, source, floored),
+    };
+    if let Some((third, effective_floor)) = floored {
         tracing::warn!(
-            asked_mb = asked >> 20,
-            title_mb = own >> 20,
-            "streamed memory: the budget asked for ({}) is not below the title's, which stays",
-            source
+            third_mb = third >> 20,
+            floor_mb = effective_floor >> 20,
+            process_budget_mb = process >> 20,
+            physical_mb = physical >> 20,
+            "streamed memory: a third of the card's budget ({} MB) fell below the {} MB floor; clamping automatic stream budget to {} MB (use --stream-budget title or <MB> to override)",
+            third >> 20,
+            effective_floor >> 20,
+            effective_floor >> 20,
         );
-        return;
     }
     let mut categories = [[0u64; 2]; CATEGORIES];
     for (i, c) in categories.iter_mut().enumerate() {
@@ -1264,25 +1485,276 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
-    fn auto_stream_budget_only_lowers_small_cards_without_an_asked_budget() {
+    fn auto_stream_budget_caps_floor_at_half_limit_and_respects_bounds() {
         const MIB: u64 = 1 << 20;
-        // An asked-for budget always stands, whatever the card.
-        assert_eq!(auto_stream_budget(2000 * MIB, 8 << 30, 8 << 30), 2000 * MIB);
-        assert_eq!(auto_stream_budget(2000 * MIB, 16 << 30, 16 << 30), 2000 * MIB);
-        // No ask: a third of the smaller of process budget and the adapter's
-        // physical memory, gated on the physical size being under 10 GiB.
-        assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30), ((8 << 30) / 3) & !0xFFFF);
-        assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), 2 << 30);
-        // A larger adapter whose process budget currently sits below the
-        // gate (pressure, or a low --card-budget) is not a small card.
-        assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30), 0);
-        assert_eq!(auto_stream_budget(0, 4 << 30, 16 << 30), 0);
-        // At and above the physical gate, and with either figure unknown,
-        // nothing is asked for.
-        assert_eq!(auto_stream_budget(0, 10 << 30, 10 << 30), 0);
-        assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30), 0);
-        assert_eq!(auto_stream_budget(0, 0, 0), 0);
-        assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
+        const GIB: u64 = 1 << 30;
+        let cases: &[(u64, u64, u64)] = &[
+            // Constrained DXGI process budgets and small adapters: floor scales down to limit / 2.
+            (1 * GIB, 6 * GIB, 512 * MIB),
+            (1536 * MIB, 6 * GIB, 768 * MIB),
+            (512 * MIB, 2 * GIB, 256 * MIB),
+            (1 * GIB, 1 * GIB, 512 * MIB),
+            (1536 * MIB, 1536 * MIB, 768 * MIB),
+            (2 * GIB, 6 * GIB, 1024 * MIB),
+            (3 * GIB, 6 * GIB, AUTO_LEAST),
+            // Real 4-6 GiB cards with >= 3 GiB live budget keep the full 1536 MiB floor.
+            (4 * GIB, 4 * GIB, AUTO_LEAST),
+            (4 * GIB, 6 * GIB, AUTO_LEAST),
+            (4300 * MIB, 6 * GIB, AUTO_LEAST),
+            // Exact boundary where limit / 3 == AUTO_LEAST (4608 MiB).
+            (4608 * MIB, 6 * GIB, AUTO_LEAST),
+            // Above 4608 MiB: normal one-third share (> 1536 MiB).
+            (6 * GIB, 6 * GIB, 2 * GIB),
+            (6 * GIB, 8 * GIB, 2 * GIB),
+            (8 * GIB, 8 * GIB, ((8 * GIB) / 3) & !0xFFFF),
+            // Large adapters (>= 10 GiB) never auto-lower even under a low process budget.
+            (8 * GIB, 16 * GIB, 0),
+            (4 * GIB, 16 * GIB, 0),
+            (1 * GIB, 10 * GIB, 0),
+            (10 * GIB, 10 * GIB, 0),
+            (16 * GIB, 16 * GIB, 0),
+            // Unknown memory figures.
+            (0, 0, 0),
+            (8 * GIB, 0, 0),
+            (0, 8 * GIB, 0),
+            // Tiny / unaligned limits remain 64 KiB aligned and bounded.
+            (64 << 10, 6 * GIB, 0),
+            (128 << 10, 6 * GIB, 64 << 10),
+            (1 * GIB + 12345, 6 * GIB, 512 * MIB),
+        ];
+
+        for &(process, physical, expected) in cases {
+            let got = auto_stream_budget(process, physical);
+            assert_eq!(got, expected, "process={process}, physical={physical}");
+            assert_eq!(got & 0xFFFF, 0, "result must be 64 KiB aligned");
+            assert!(
+                got == 0 || got <= process.min(physical),
+                "budget {got} exceeded min({process}, {physical})"
+            );
+        }
+
+        // Verify the safety invariant across a broad grid of process and physical sizes.
+        let sizes = [
+            0,
+            1,
+            64 << 10,
+            128 << 10,
+            256 << 10,
+            1 * MIB,
+            256 * MIB,
+            512 * MIB,
+            1 * GIB,
+            1536 * MIB,
+            2 * GIB,
+            3 * GIB,
+            4 * GIB,
+            4300 * MIB,
+            6 * GIB,
+            8 * GIB,
+            10 * GIB,
+            16 * GIB,
+        ];
+        for &process in &sizes {
+            for &physical in &sizes {
+                let got = auto_stream_budget(process, physical);
+                assert_eq!(got & 0xFFFF, 0, "process={process}, physical={physical}");
+                assert!(
+                    got == 0 || got <= process.min(physical),
+                    "invariant violated for process={process}, physical={physical}: got={got}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn chosen_budget_handles_auto_title_and_explicit_bytes() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        // Title mode never lowers, even on small cards.
+        let title_6g = chosen_budget(StreamBudget::Title, 4 * GIB, 6 * GIB);
+        assert_eq!(title_6g.bytes, 0);
+        assert_eq!(title_6g.from, BUDGET_TITLES);
+        assert_eq!(title_6g.floored, None);
+
+        let title_8g = chosen_budget(StreamBudget::Title, 8 * GIB, 8 * GIB);
+        assert_eq!(title_8g.bytes, 0);
+        assert_eq!(title_8g.from, BUDGET_TITLES);
+
+        // Auto mode keeps one-third when at or above the effective floor.
+        let auto_8g = chosen_budget(StreamBudget::Auto, 8 * GIB, 8 * GIB);
+        assert_eq!(auto_8g.bytes, ((8 * GIB) / 3) & !0xFFFF);
+        assert_eq!(auto_8g.from, BUDGET_AUTO);
+        assert_eq!(auto_8g.floored, None);
+
+        let auto_exact = chosen_budget(StreamBudget::Auto, 4608 * MIB, 6 * GIB);
+        assert_eq!(auto_exact.bytes, AUTO_LEAST);
+        assert_eq!(auto_exact.from, BUDGET_AUTO);
+        assert_eq!(auto_exact.floored, None);
+
+        // Auto mode records both the unclamped third and the real effective floor.
+        let auto_6g_low = chosen_budget(StreamBudget::Auto, 4300 * MIB, 6 * GIB);
+        assert_eq!(auto_6g_low.bytes, AUTO_LEAST);
+        assert_eq!(auto_6g_low.from, BUDGET_AUTO);
+        assert_eq!(auto_6g_low.floored, Some((((4300 * MIB) / 3) & !0xFFFF, AUTO_LEAST)));
+
+        let auto_4g = chosen_budget(StreamBudget::Auto, 4 * GIB, 4 * GIB);
+        assert_eq!(auto_4g.bytes, AUTO_LEAST);
+        assert_eq!(auto_4g.from, BUDGET_AUTO);
+        assert_eq!(auto_4g.floored, Some((((4 * GIB) / 3) & !0xFFFF, AUTO_LEAST)));
+
+        // Constrained budget (< 3 GiB): effective floor is limit / 2, not hardcoded AUTO_LEAST.
+        let auto_1g_on_6g = chosen_budget(StreamBudget::Auto, 1 * GIB, 6 * GIB);
+        assert_eq!(auto_1g_on_6g.bytes, 512 * MIB);
+        assert_eq!(auto_1g_on_6g.from, BUDGET_AUTO);
+        assert_eq!(auto_1g_on_6g.floored, Some((((1 * GIB) / 3) & !0xFFFF, 512 * MIB)));
+
+        let auto_1g_adapter = chosen_budget(StreamBudget::Auto, 1 * GIB, 1 * GIB);
+        assert_eq!(auto_1g_adapter.bytes, 512 * MIB);
+        assert_eq!(auto_1g_adapter.from, BUDGET_AUTO);
+        assert_eq!(auto_1g_adapter.floored, Some((((1 * GIB) / 3) & !0xFFFF, 512 * MIB)));
+
+        // Auto mode does not lower on >= 10 GiB or unknown memory.
+        for (process, physical) in [(10 * GIB, 10 * GIB), (16 * GIB, 16 * GIB), (0, 8 * GIB), (8 * GIB, 0), (0, 0)] {
+            let auto = chosen_budget(StreamBudget::Auto, process, physical);
+            assert_eq!(auto.bytes, 0, "{process} {physical}");
+            assert_eq!(auto.from, BUDGET_TITLES);
+            assert_eq!(auto.floored, None);
+        }
+
+        // Explicit Bytes mode aligns down to 64 KiB and marks BUDGET_ASKED.
+        let bytes = chosen_budget(StreamBudget::Bytes(2500 * MIB + 5), 16 * GIB, 16 * GIB);
+        assert_eq!(bytes.bytes, 2500 * MIB);
+        assert_eq!(bytes.from, BUDGET_ASKED);
+        assert_eq!(bytes.floored, None);
+
+        let bytes_unknown_gpu = chosen_budget(StreamBudget::Bytes(2500 * MIB), 0, 0);
+        assert_eq!(bytes_unknown_gpu.bytes, 2500 * MIB);
+        assert_eq!(bytes_unknown_gpu.from, BUDGET_ASKED);
+    }
+
+    #[test]
+    fn plan_budget_lowering_handles_own_below_floor_and_title_vs_process_budget() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+
+        // Title's own budget is already below the effective floor: no lowering and no false floor clamp.
+        assert_eq!(
+            plan_budget_lowering(StreamBudget::Auto, 1024 * MIB, 4 * GIB, 6 * GIB),
+            BudgetDecision::KeepAlreadyWithin {
+                asked: AUTO_LEAST,
+                own: 1024 * MIB,
+                source: "auto floor for this card's memory",
+            }
+        );
+        assert_eq!(
+            plan_budget_lowering(StreamBudget::Auto, AUTO_LEAST, 4 * GIB, 6 * GIB),
+            BudgetDecision::KeepAlreadyWithin {
+                asked: AUTO_LEAST,
+                own: AUTO_LEAST,
+                source: "auto floor for this card's memory",
+            }
+        );
+        assert_eq!(
+            plan_budget_lowering(StreamBudget::Auto, 0, 4 * GIB, 6 * GIB),
+            BudgetDecision::KeepAlreadyWithin {
+                asked: AUTO_LEAST,
+                own: 0,
+                source: "auto floor for this card's memory",
+            }
+        );
+
+        // Title's own budget is above the effective floor: lowering happens and carries the real floor.
+        assert_eq!(
+            plan_budget_lowering(StreamBudget::Auto, 3000 * MIB, 4 * GIB, 6 * GIB),
+            BudgetDecision::Lower {
+                asked: AUTO_LEAST,
+                from: BUDGET_AUTO,
+                source: "auto floor for this card's memory",
+                floored: Some((((4 * GIB) / 3) & !0xFFFF, AUTO_LEAST)),
+            }
+        );
+        assert_eq!(
+            plan_budget_lowering(StreamBudget::Auto, 3000 * MIB, 1 * GIB, 6 * GIB),
+            BudgetDecision::Lower {
+                asked: 512 * MIB,
+                from: BUDGET_AUTO,
+                source: "auto floor for this card's memory",
+                floored: Some((((1 * GIB) / 3) & !0xFFFF, 512 * MIB)),
+            }
+        );
+        // Normal one-third lowering (above floor): floored is None.
+        assert_eq!(
+            plan_budget_lowering(StreamBudget::Auto, 4000 * MIB, 8 * GIB, 8 * GIB),
+            BudgetDecision::Lower {
+                asked: ((8 * GIB) / 3) & !0xFFFF,
+                from: BUDGET_AUTO,
+                source: "auto for this card's memory",
+                floored: None,
+            }
+        );
+        // Large card: keep silently.
+        assert_eq!(
+            plan_budget_lowering(StreamBudget::Auto, 4000 * MIB, 16 * GIB, 16 * GIB),
+            BudgetDecision::KeepSilent
+        );
+
+        // --stream-budget title: warns when own exceeds the live DXGI process budget.
+        assert_eq!(
+            plan_budget_lowering(StreamBudget::Title, 3000 * MIB, 2 * GIB, 6 * GIB),
+            BudgetDecision::KeepTitleExceedsProcess {
+                own: 3000 * MIB,
+                process: 2 * GIB,
+                auto: 1024 * MIB,
+            }
+        );
+        assert_eq!(
+            plan_budget_lowering(StreamBudget::Title, 3000 * MIB, 2 * GIB, 16 * GIB),
+            BudgetDecision::KeepTitleExceedsProcess {
+                own: 3000 * MIB,
+                process: 2 * GIB,
+                auto: 0,
+            }
+        );
+        // --stream-budget title: says auto would lower only when auto > 0 && auto < own.
+        assert_eq!(
+            plan_budget_lowering(StreamBudget::Title, 3000 * MIB, 4 * GIB, 6 * GIB),
+            BudgetDecision::KeepTitleAutoWouldLower {
+                own: 3000 * MIB,
+                auto: AUTO_LEAST,
+            }
+        );
+        // --stream-budget title when own <= auto: does NOT claim auto would lower it.
+        assert_eq!(
+            plan_budget_lowering(StreamBudget::Title, 1024 * MIB, 4 * GIB, 6 * GIB),
+            BudgetDecision::KeepTitle { own: 1024 * MIB }
+        );
+        assert_eq!(
+            plan_budget_lowering(StreamBudget::Title, 0, 4 * GIB, 6 * GIB),
+            BudgetDecision::KeepTitle { own: 0 }
+        );
+        assert_eq!(
+            plan_budget_lowering(StreamBudget::Title, 4000 * MIB, 16 * GIB, 16 * GIB),
+            BudgetDecision::KeepTitle { own: 4000 * MIB }
+        );
+
+        // Explicit --stream-budget <MB> lowers when below own and keeps when at/above own.
+        assert_eq!(
+            plan_budget_lowering(StreamBudget::Bytes(2000 * MIB), 3000 * MIB, 8 * GIB, 8 * GIB),
+            BudgetDecision::Lower {
+                asked: 2000 * MIB,
+                from: BUDGET_ASKED,
+                source: "--stream-budget",
+                floored: None,
+            }
+        );
+        assert_eq!(
+            plan_budget_lowering(StreamBudget::Bytes(4000 * MIB), 3000 * MIB, 8 * GIB, 8 * GIB),
+            BudgetDecision::KeepAlreadyWithin {
+                asked: 4000 * MIB,
+                own: 3000 * MIB,
+                source: "--stream-budget",
+            }
+        );
     }
 
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {

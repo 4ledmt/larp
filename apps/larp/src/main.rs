@@ -148,11 +148,12 @@ enum Command {
         #[arg(long, value_enum)]
         console: Option<Console>,
         /// The title's budget for streamed memory (texture levels and
-        /// geometry) in MB, in place of the one it sets for the console it
-        /// sees: for a card with less memory than that console. Lower
-        /// only; the title drops levels to fit.
-        #[arg(long, value_name = "MB", value_parser = parse_budget_mb)]
-        stream_budget: Option<u64>,
+        /// geometry): `auto` (default: a third of a card under 10 GiB, floored
+        /// at up to 1536 MB capped at half the live budget), `title` (keep the
+        /// title's own budget), or an explicit cap in MB. Lower only; the
+        /// title drops levels to fit.
+        #[arg(long, value_name = "auto|title|MB", value_parser = parse_stream_budget)]
+        stream_budget: Option<larp_hle::pager::StreamBudget>,
         /// The budget of the card's memory the layer goes by, in MB, in
         /// place of the system's where it is lower: for a card other
         /// programs share, or to run as a smaller card.
@@ -198,6 +199,21 @@ enum Console {
 }
 
 const MAX_BUDGET_MB: u64 = 1_048_576;
+
+fn parse_stream_budget(value: &str) -> Result<larp_hle::pager::StreamBudget, String> {
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("auto") {
+        return Ok(larp_hle::pager::StreamBudget::Auto);
+    }
+    if trimmed.eq_ignore_ascii_case("title") {
+        return Ok(larp_hle::pager::StreamBudget::Title);
+    }
+    parse_budget_mb(trimmed)
+        .map(|mb| larp_hle::pager::StreamBudget::Bytes(mb << 20))
+        .map_err(|_| {
+            format!("stream budget must be auto, title, or a positive integer in MB (1..={MAX_BUDGET_MB})")
+        })
+}
 
 fn parse_budget_mb(value: &str) -> Result<u64, String> {
     let mb = value
@@ -306,8 +322,9 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_budget_mb, Cli};
+    use super::{parse_budget_mb, parse_stream_budget, Cli, Command};
     use clap::Parser;
+    use larp_hle::pager::StreamBudget;
 
     #[test]
     fn budget_parser_accepts_positive_values_without_shift_overflow() {
@@ -319,9 +336,22 @@ mod tests {
     }
 
     #[test]
+    fn stream_budget_parser_accepts_auto_title_and_mb_and_rejects_invalid() {
+        assert_eq!(parse_stream_budget("auto").unwrap(), StreamBudget::Auto);
+        assert_eq!(parse_stream_budget(" AUTO ").unwrap(), StreamBudget::Auto);
+        assert_eq!(parse_stream_budget("title").unwrap(), StreamBudget::Title);
+        assert_eq!(parse_stream_budget(" Title ").unwrap(), StreamBudget::Title);
+        assert_eq!(parse_stream_budget("2500").unwrap(), StreamBudget::Bytes(2500 << 20));
+        assert_eq!(parse_stream_budget("1048576").unwrap(), StreamBudget::Bytes(1_048_576 << 20));
+        for bad in ["0", "1048577", "18446744073709551615", "", "lots", "-100"] {
+            assert!(parse_stream_budget(bad).is_err(), "{bad:?} should be rejected");
+        }
+    }
+
+    #[test]
     fn run_budgets_reject_zero_and_values_above_one_tib() {
         for option in ["--stream-budget", "--card-budget"] {
-            for value in ["0", "1048577"] {
+            for value in ["0", "1048577", "lots"] {
                 let parsed = Cli::try_parse_from(["larp", "run", "game.exe", option, value]);
                 assert!(parsed.is_err(), "{option} {value} should be rejected");
             }
@@ -336,6 +366,18 @@ mod tests {
             "1"
         ])
         .is_ok());
+
+        for (raw, expected) in [
+            ("auto", StreamBudget::Auto),
+            ("title", StreamBudget::Title),
+            ("2500", StreamBudget::Bytes(2500 << 20)),
+        ] {
+            let cli = Cli::try_parse_from(["larp", "run", "game.exe", "--stream-budget", raw]).unwrap();
+            match cli.command {
+                Command::Run { stream_budget, .. } => assert_eq!(stream_budget, Some(expected), "{raw}"),
+                _ => panic!("expected Run subcommand"),
+            }
+        }
     }
 
     #[cfg(windows)]

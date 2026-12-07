@@ -10,7 +10,7 @@ pub fn run(
     strict: bool,
     execute: bool,
     console: Option<Console>,
-    stream_budget: Option<u64>,
+    stream_budget: larp_hle::pager::StreamBudget,
     card_budget: Option<u64>,
     title_args: &[String],
 ) -> Result<()> {
@@ -229,7 +229,7 @@ pub fn run(
     crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
-    crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
+    crate::hooks::stream_pager(&hash, image.base(), stream_budget).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
     crate::hooks::render_phases(&hash, image.base());
@@ -771,14 +771,20 @@ mod prompt_style_tests {
 /// environment does not set is set from it, each budget the command line
 /// does not give is taken from it. Also reads NVIDIA's shader heap for the
 /// menu. Run before anything reads them (the advisor, the mods, the title).
-pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Option<u64>, Option<u64>) {
+pub fn menu_choices(
+    exe: &Path,
+    stream: Option<larp_hle::pager::StreamBudget>,
+    card: Option<u64>,
+) -> (larp_hle::pager::StreamBudget, Option<u64>) {
     #[cfg(windows)]
     larp_hle::settings::shader_heap_is(crate::nvprofile::query_heap_mb("larp.exe"));
-    let Ok(cfg) = larp_core::Config::load() else { return (stream, card) };
+    let Ok(cfg) = larp_core::Config::load() else { return (stream.unwrap_or_default(), card) };
     let title_dir = exe.parent().unwrap_or(Path::new("."));
     let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
     let title = larp_hle::runtime::Title::from_manifest(&manifest);
-    let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
+    let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else {
+        return (stream.unwrap_or_default(), card);
+    };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
     let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
@@ -889,8 +895,11 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             println!("settings       menu: {var}={to}");
         }
     }
-    let budget = |key: &str| value(key).and_then(|v| crate::parse_budget_mb(&v).ok());
-    (stream.or_else(|| budget("stream_budget")), card.or_else(|| budget("card_budget")))
+    let stream = stream
+        .or_else(|| value("stream_budget").and_then(|v| crate::parse_stream_budget(&v).ok()))
+        .unwrap_or_default();
+    let card = card.or_else(|| value("card_budget").and_then(|v| crate::parse_budget_mb(&v).ok()));
+    (stream, card)
 }
 /// `LARP_TITLE_WATCHDOG=0`: the title's watchdog is told to quit. It ends
 /// the process when its heartbeat has not changed for 30 one-second ticks,

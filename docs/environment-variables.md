@@ -6,7 +6,7 @@
 
 | Command | Description |
 |---|---|
-| `larp.exe run "<game_exe>" --execute [--console series-x\|series-s] [--stream-budget <MB>]` | Runs the title (normally invoked via `series-s.cmd` / `series-x.cmd`). |
+| `larp.exe run "<game_exe>" --execute [--console series-x\|series-s] [--stream-budget auto\|title\|<MB>]` | Runs the title (normally invoked via `series-s.cmd` / `series-x.cmd`). `--stream-budget`: `auto` (default: a third of a card under 10 GiB, floored at up to 1536 MB capped at half the live budget), `title` (keep the title's own budget), or `<MB>` (CLI and `settings.ini` `stream_budget`). |
 | `larp.exe nv-profile` | Shows the current NVIDIA driver shader heap (`0x001ABC0F`) setting for `larp.exe` (no Admin needed). |
 | `larp.exe nv-profile --mb 2048` *(or `1024`)* | Creates/updates the `"Larp (shader heap)"` NVIDIA driver profile (run from **Administrator** PowerShell/CMD). |
 | `larp.exe nv-profile --remove` | Removes the `"Larp (shader heap)"` NVIDIA profile (requires Administrator). |
