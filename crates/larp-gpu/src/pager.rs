@@ -163,6 +163,7 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
     let _ = TITLE.set(title);
     let _ = IN_FLIGHT.set(in_flight);
     ASKED.store(budget.unwrap_or(0), Relaxed);
+    let _ = cheap_refusals();
 }
 
 /// The pool budget to lower the title's to: the launch's own where it asked
@@ -321,6 +322,10 @@ impl Locked {
 
 impl Drop for Locked {
     fn drop(&mut self) {
+        if cheap_refusals() {
+            PUBLISHED_USED.store(self.used().wrapping_add(1), Relaxed);
+            CHEAP_STREAK.store(0, Relaxed);
+        }
         // SAFETY: as above.
         let unlock: extern "system" fn(usize) = unsafe { std::mem::transmute(self.0.unlock_fn) };
         unlock(self.0.lock);
@@ -819,7 +824,6 @@ unsafe fn chunk(map: *mut u8, i: usize) -> *mut u64 {
 /// `physical_count` at +1, the base at +8, the chunks from +16), alive and
 /// the caller's for the call.
 pub unsafe fn alloc_map(map: *mut u8) -> bool {
-    let t = Locked::take();
     // SAFETY: the map's header and chunks, by the contract.
     let (virtuals, physicals) = unsafe { (usize::from(map.read()), usize::from(map.add(1).read())) };
     let count = virtuals + physicals;
@@ -838,7 +842,11 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         }
     }
     let total = blocks.wrapping_add(u64::from(slots.wrapping_add(0xFFFF) & 0xFFFF_0000));
-    if t.used().wrapping_add(total) > t.budget() {
+    if cheap_refusals() && refuse_unlocked(total) {
+        return false;
+    }
+    let t = Locked::take();
+    if over_budget(t.used(), total, t.budget()) {
         t.starve();
         refuse(REFUSED_BUDGET, total);
         return false;
@@ -894,6 +902,46 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     // its base (whatever +24 holds when the map is empty).
     unsafe { map.add(8).cast::<u64>().write_unaligned(map.add(24).cast::<u64>().read_unaligned()) };
     true
+}
+
+fn over_budget(used: u64, total: u64, budget: u64) -> bool {
+    used.wrapping_add(total) > budget
+}
+
+#[inline]
+fn cheap_refusals() -> bool {
+    crate::pressure::governor()
+}
+
+/// Published `used + 1` from the last locked section (`0` = unpublished).
+static PUBLISHED_USED: AtomicU64 = AtomicU64::new(0);
+static CHEAP_STREAK: AtomicU64 = AtomicU64::new(0);
+const CHEAP_MOST: u64 = 256;
+static CHEAP_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+fn cheap_over_budget(published: u64, total: u64, budget: u64) -> bool {
+    published != 0 && over_budget(published - 1, total, budget)
+}
+
+fn refuse_cheaply(published: u64, budget: u64, total: u64, starve: impl FnOnce()) -> bool {
+    if CHEAP_STREAK.load(Relaxed) >= CHEAP_MOST || !cheap_over_budget(published, total, budget) {
+        return false;
+    }
+    CHEAP_STREAK.fetch_add(1, Relaxed);
+    starve();
+    refuse(REFUSED_BUDGET, total);
+    CHEAP_REFUSED.fetch_add(1, Relaxed);
+    true
+}
+
+fn refuse_unlocked(total: u64) -> bool {
+    let t = title();
+    // SAFETY: title's budget in its mapped image, set before first hand-out.
+    let budget = unsafe { (t.budget as *const u64).read_volatile() };
+    refuse_cheaply(PUBLISHED_USED.load(Relaxed), budget, total, || {
+        // SAFETY: title's starved flag byte, only written to 1 here (same as `Locked::starve`).
+        unsafe { (t.starved as *mut u8).write_volatile(1) }
+    })
 }
 
 /// The slots of a small chunk of `size` bytes; a chunk of no bytes takes
@@ -1204,7 +1252,12 @@ pub(crate) fn line(frames: f64) {
     if let Some((r, since)) = said {
         let (used, budget) = title_use();
         let from = budget_from(BUDGET_FROM.load(Relaxed));
-        tracing::info!("{}", refusals_line(r, since, used, budget, from));
+        let cheap = if cheap_refusals() {
+            format!("; {} refusals since start without pager lock (LARP_VRAM_GOVERNOR)", CHEAP_REFUSED.load(Relaxed))
+        } else {
+            String::new()
+        };
+        tracing::info!("{}{cheap}", refusals_line(r, since, used, budget, from));
     }
     // The registry walk and allocator lock below are only for the debug
     // line. Do not stop a title present or streaming worker for a hidden line.
@@ -1421,5 +1474,26 @@ mod tests {
             r.note(t0 + REFUSALS_EVERY, Refused::default()),
             Some((refused(1, u64::MAX, 0, 0), Some(REFUSALS_EVERY)))
         );
+    }
+
+    #[test]
+    fn unlocked_refusal_matches_locked_check_and_respects_streak_cap() {
+        const MIB: u64 = 1 << 20;
+        let vals = [0, 1, 64 << 10, 2400 * MIB - (64 << 10), 2400 * MIB, 2400 * MIB + 1, u64::MAX - 1, u64::MAX];
+        for (u, t, b) in vals.into_iter().flat_map(|u| vals.into_iter().flat_map(move |t| vals.into_iter().map(move |b| (u, t, b)))) {
+            if u != u64::MAX { assert_eq!(cheap_over_budget(u + 1, t, b), over_budget(u, t, b)); }
+            assert!(!cheap_over_budget(0, t, b));
+        }
+        let (budget, full) = (2400 * MIB, (2400 * MIB) + 1);
+        let counts = || (FRAME[REFUSED_BUDGET].load(Relaxed), FRAME[REFUSED_BUDGET_BYTES].load(Relaxed));
+        CHEAP_STREAK.store(0, Relaxed);
+        let (before, mut starved) = (counts(), 0);
+        assert!(refuse_cheaply(full, budget, 64 << 10, || starved += 1));
+        assert_eq!((counts().0 - before.0, counts().1 - before.1, starved), (1, 64 << 10, 1));
+        assert!(!refuse_cheaply(full - (64 << 10), budget, 64 << 10, || starved += 1) && !refuse_cheaply(0, budget, u64::MAX, || starved += 1));
+        assert_eq!(starved, 1);
+        CHEAP_STREAK.store(0, Relaxed);
+        assert_eq!((0..CHEAP_MOST * 2).filter(|_| refuse_cheaply(full, budget, 1, || {})).count() as u64, CHEAP_MOST);
+        CHEAP_STREAK.store(0, Relaxed);
     }
 }

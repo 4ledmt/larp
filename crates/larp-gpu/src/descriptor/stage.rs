@@ -799,6 +799,8 @@ pub(crate) struct Kept {
     texture: Option<super::host::TextureUse>,
     /// Kept by address: the frame of its last use plus one.
     used: AtomicU64,
+    /// Heap heat slot for streamed texture views (`NO_SLOT` when governor off or untracked).
+    heat: u32,
 }
 
 /// The kept views of table entries, by the entry's index, in pages made at
@@ -1427,6 +1429,12 @@ fn touch(used: &AtomicU64, now: u64) {
     }
 }
 
+#[inline]
+fn bound(k: *const Kept) -> *const Kept {
+    crate::texheap::touch(live_ref(k).heat);
+    k
+}
+
 /// Whether kept view `k` is the one an entry whose key is `key` answers
 /// with for records of `generation` (`words`: of an entry of
 /// [`PLACED_TABLE`], the record's words, whose view it must be).
@@ -1482,13 +1490,14 @@ fn take_kept(i: u32, generation: u32) -> Got {
     };
     if let Some(kept) = kept_answering(e, e.key.load(Acquire), generation, None) {
         touch(&e.used, now);
-        return Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
+        return Got::Staged(Taken { shows: Shows::Kept(bound(kept)), found: Found::Table, made: false });
     }
     // Made here, under the entry's lock (once, whoever asks meanwhile).
     let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
     let key = e.key.load(Acquire);
     if let Some(kept) = held.as_ref().filter(|k| kept_answers(k, key, generation, None)) {
         touch(&e.used, now);
+        bound(Arc::as_ptr(kept));
         return Got::Staged(Taken::kept(kept, Found::Table, false));
     }
     let Some(view) = view_at(i, generation) else {
@@ -1555,13 +1564,14 @@ fn take_entry(r: &Record, make: bool) -> Got {
     let now = now();
     if let Some(kept) = kept_answering(e, e.key.load(Acquire), generation, Some(words)) {
         touch(&e.used, now);
-        return Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
+        return Got::Staged(Taken { shows: Shows::Kept(bound(kept)), found: Found::Table, made: false });
     }
     // Made here, under the entry's lock (once, whoever asks meanwhile).
     let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
     let key = e.key.load(Acquire);
     if let Some(kept) = held.as_ref().filter(|k| kept_answers(k, key, generation, Some(words))) {
         touch(&e.used, now);
+        bound(Arc::as_ptr(kept));
         return Got::Staged(Taken::kept(kept, Found::Table, false));
     }
     // The entry ended since the record was written ([`left`]): the record
@@ -1675,6 +1685,7 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
         // (A change that met its range said so on it, [`changed`].)
         if !found.met.load(Acquire) {
             touch(&found.used, now);
+            bound(Arc::as_ptr(found));
             return Got::Staged(Taken::kept(found, Found::Fallback, false));
         }
         // Out of its map and its index, it ends.
@@ -1749,6 +1760,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     }
     // With the bytes its raw view begins early by, for the slot's entry in
     // the heap's table of shifts.
+    crate::texheap::view_making();
     let resource = match super::host::make(&view, at) {
         Some((resource, shift)) => {
             super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
@@ -1833,6 +1845,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         resolved,
         texture,
         used: AtomicU64::new(0),
+        heat: crate::texheap::view_made(),
     }))
 }
 
@@ -2623,6 +2636,7 @@ mod tests {
             resolved: None,
             texture: None,
             used: AtomicU64::new(0),
+            heat: crate::texheap::NO_SLOT,
         })
     }
 

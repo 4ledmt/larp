@@ -4315,6 +4315,52 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     drop(freed);
 }
 
+/// Frees spare list-scratch chunks that lie in card VRAM; PC system-memory chunks stay kept.
+pub(crate) fn release_spare_scratch() -> (u64, u64) {
+    let freed = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let freed = take_card_spares(&mut spare, |chunk| chunk.card);
+        if freed.is_empty() {
+            return (0, 0);
+        }
+        freed
+    };
+    let n = freed.len() as u64;
+    let bytes: u64 = freed.iter().map(|(_, size)| size).sum();
+    ALIVE[3].fetch_sub(n, Ordering::Relaxed);
+    ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
+    ALIVE[1].fetch_sub(n, Ordering::Relaxed);
+    ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
+    drop(freed);
+    (n, bytes)
+}
+
+fn take_card_spares<T>(spare: &mut Spare<T>, on_card: impl Fn(&T) -> bool) -> Vec<(T, u64)> {
+    let (taken, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut spare.kept).into_iter().partition(|(t, _)| on_card(t));
+    spare.kept = kept;
+    spare.bytes = spare.kept.iter().map(|(_, size)| size).sum();
+    taken
+}
+
+#[cfg(test)]
+mod spare_scratch_release_tests {
+    use super::{Spare, take_card_spares};
+
+    #[test]
+    fn only_card_chunks_are_reclaimed_and_pc_chunks_stay_kept() {
+        let mut spare = Spare::<(u32, bool)>::new();
+        for (id, card, size) in [(1, false, 256), (2, true, 4096), (3, false, 4096), (4, true, 256)] {
+            assert!(spare.give((id, card), size, u64::MAX).is_none());
+        }
+        let taken = take_card_spares(&mut spare, |&(_, card)| card);
+        assert_eq!(taken.iter().map(|((id, _), sz)| (*id, *sz)).collect::<Vec<_>>(), [(2, 4096), (4, 256)]);
+        assert_eq!(spare.kept.iter().map(|((id, _), _)| *id).collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(spare.bytes, 256 + 4096);
+        assert!(take_card_spares(&mut spare, |&(_, card)| card).is_empty());
+        assert_eq!(spare.bytes, 256 + 4096);
+    }
+}
+
 /// What the host keeps for copies in the card's own memory
 /// ([`crate::shadow::cards`]): three lists of ours and the compare.
 struct CardWork {
@@ -14902,6 +14948,7 @@ impl Meter {
         );
         crate::overlay::perf::second(busy, copy_mb);
         crate::hostmem::second();
+        crate::pressure::second();
         crate::heapfeed::line(frames);
         copy_line(frames);
         presents_ahead_line();

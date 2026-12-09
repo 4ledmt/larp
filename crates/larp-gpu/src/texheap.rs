@@ -37,12 +37,16 @@
 //! placement shows are uploaded before they are read
 //! (`crate::texevents`).
 
+use std::cell::Cell;
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Heap, ID3D12Resource,
+};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
-use windows::core::{HRESULT, Interface};
+use windows::core::{HRESULT, IUnknown, Interface};
 
 unsafe extern "C" {
     fn larp_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, heaps: *mut *mut c_void) -> HRESULT;
@@ -56,6 +60,8 @@ unsafe extern "C" {
         bytes: *mut u64,
         how: *mut u32,
         saved: *mut u64,
+        heap: *mut *mut c_void,
+        pool: *mut u32,
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
@@ -120,6 +126,7 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
+    let (mut heap, mut pool) = (std::ptr::null_mut(), 0u32);
     let grow = crate::cardmem::may_grow(BLOCK);
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
@@ -134,6 +141,8 @@ pub(crate) fn texture(
             &mut bytes,
             &mut how,
             &mut saved,
+            &mut heap,
+            &mut pool,
         )
     };
     if made.is_err() || texture.is_null() {
@@ -158,8 +167,131 @@ pub(crate) fn texture(
         crate::cardmem::add(crate::cardmem::PLACED_SMALL_SAVED, saved);
     }
     crate::made::at("texture placed in a heap", bytes);
+    // Pools 0 and 2 hold non-target streamed textures eligible for governor demotion.
+    if crate::pressure::governor()
+        && crate::pressure::eligible(crate::hostmem::Pool::Streamed)
+        && (pool == 0 || pool == 2)
+        && !heap.is_null()
+    {
+        // SAFETY: the heap backing `texture`, alive while `texture` is live.
+        if let Some(heap) = unsafe { ID3D12Heap::from_raw_borrowed(&heap) } {
+            PLACED_SLOT.set(slot_of(heap));
+        }
+    }
     // SAFETY: a reference the call gave us.
     Some(unsafe { ID3D12Resource::from_raw(texture) })
+}
+
+const SLOTS: usize = 512;
+pub(crate) const NO_SLOT: u32 = u32::MAX;
+const COLD_FRAMES: u64 = 600;
+const LOWER_MOST: usize = 8;
+
+static LAST_USED: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
+
+struct Followed {
+    heap: ID3D12Heap,
+    lowered: bool,
+}
+// SAFETY: D3D12 heaps are free-threaded.
+unsafe impl Send for Followed {}
+
+static FOLLOWED: Mutex<Vec<Option<Followed>>> = Mutex::new(Vec::new());
+
+thread_local! {
+    static PLACED_SLOT: Cell<u32> = const { Cell::new(NO_SLOT) };
+    static TOUCHED: Cell<u32> = const { Cell::new(NO_SLOT) };
+}
+
+fn slot_of(heap: &ID3D12Heap) -> u32 {
+    let mut f = FOLLOWED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(i) = f.iter().position(|e| e.as_ref().is_some_and(|e| e.heap.as_raw() == heap.as_raw())) {
+        LAST_USED[i].store(crate::frame::current(), Relaxed);
+        return i as u32;
+    }
+    let i = match f.iter().position(Option::is_none) {
+        Some(i) => i,
+        None if f.len() < SLOTS => { f.push(None); f.len() - 1 }
+        None => return NO_SLOT,
+    };
+    LAST_USED[i].store(crate::frame::current(), Relaxed);
+    f[i] = Some(Followed { heap: heap.clone(), lowered: false });
+    i as u32
+}
+
+#[inline]
+pub(crate) fn placing() {
+    if crate::pressure::governor() { PLACED_SLOT.set(NO_SLOT); }
+}
+
+#[inline]
+pub(crate) fn placed_slot() -> u32 {
+    if crate::pressure::governor() { PLACED_SLOT.replace(NO_SLOT) } else { NO_SLOT }
+}
+
+/// Records a use of the followed heap at `slot` (at most one atomic store per frame).
+#[inline]
+pub(crate) fn touch(slot: u32) {
+    if let Some(last) = LAST_USED.get(slot as usize) {
+        touch_at(last, crate::frame::current());
+        TOUCHED.set(slot);
+    }
+}
+
+fn touch_at(last: &AtomicU64, frame: u64) {
+    if last.load(Relaxed) != frame { last.store(frame, Relaxed); }
+}
+
+#[inline]
+pub(crate) fn view_making() {
+    if crate::pressure::governor() { TOUCHED.set(NO_SLOT); }
+}
+
+#[inline]
+pub(crate) fn view_made() -> u32 {
+    if crate::pressure::governor() { TOUCHED.replace(NO_SLOT) } else { NO_SLOT }
+}
+
+fn references(heap: &ID3D12Heap) -> u32 {
+    let raw = heap.as_raw();
+    // SAFETY: live COM pointer; AddRef + Release returns current refcount.
+    unsafe {
+        let Some(unknown) = IUnknown::from_raw_borrowed(&raw) else { return 0 };
+        let methods = unknown.vtable();
+        (methods.AddRef)(raw);
+        (methods.Release)(raw)
+    }
+}
+
+/// Demotes cold streamed-texture heaps under pressure, restores warmed/all heaps on reuse/recovery,
+/// and releases heaps no longer held by D3D12MA.
+pub(crate) fn govern(lower: bool) -> (u64, u64) {
+    let Some(host) = crate::host::host_if_initialized() else { return (0, 0) };
+    let frame = crate::frame::current();
+    let mut gone = Vec::new();
+    let (to_lower, to_raise, lowered) = {
+        let mut f = FOLLOWED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for e in f.iter_mut() {
+            if e.as_ref().is_some_and(|x| references(&x.heap) <= 1) { gone.extend(e.take()); }
+        }
+        let live: Vec<usize> = (0..f.len()).filter(|&i| f[i].is_some()).collect();
+        let heats: Vec<(u64, bool)> = live.iter().map(|&i| (LAST_USED[i].load(Relaxed), f[i].as_ref().is_some_and(|e| e.lowered))).collect();
+        let (lo, hi) = if lower {
+            crate::pressure::victims(&heats, frame, COLD_FRAMES, LOWER_MOST)
+        } else {
+            (Vec::new(), (0..heats.len()).filter(|&i| heats[i].1).collect())
+        };
+        let mut take = |at: &[usize], to: bool| -> Vec<ID3D12Heap> {
+            at.iter().filter_map(|&k| { let e = f[live[k]].as_mut()?; e.lowered = to; Some(e.heap.clone()) }).collect()
+        };
+        let (to_lower, to_raise) = (take(&lo, true), take(&hi, false));
+        let lowered = f.iter().flatten().filter(|e| e.lowered).count() as u64;
+        (to_lower, to_raise, lowered)
+    };
+    drop(gone);
+    for heap in &to_lower { crate::residency::set_heap(&host.device, heap, crate::residency::Priority::Low); }
+    for heap in &to_raise { crate::residency::set_heap(&host.device, heap, crate::residency::Priority::Normal); }
+    (lowered, lowered * BLOCK)
 }
 
 /// The bytes of the heaps on the card and, of them, those in pieces taken
@@ -188,4 +320,27 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
         larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
     }
     Some([count, pooled, all])
+}
+
+#[cfg(test)]
+mod heat_tests {
+    use super::{LAST_USED, NO_SLOT, TOUCHED, touch, touch_at};
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    #[test]
+    fn touch_updates_once_per_frame_and_tracks_slot_for_kept_views() {
+        let last = AtomicU64::new(7);
+        touch_at(&last, 7);
+        assert_eq!(last.load(Relaxed), 7);
+        touch_at(&last, 9);
+        assert_eq!(last.load(Relaxed), 9);
+
+        TOUCHED.set(NO_SLOT);
+        touch(NO_SLOT);
+        assert_eq!(TOUCHED.get(), NO_SLOT);
+        let slot = (LAST_USED.len() - 1) as u32;
+        touch(slot);
+        assert_eq!(TOUCHED.replace(NO_SLOT), slot);
+        assert_eq!(LAST_USED[slot as usize].load(Relaxed), crate::frame::current());
+    }
 }

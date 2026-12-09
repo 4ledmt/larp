@@ -265,6 +265,34 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
     }
 }
 
+/// Releases every empty card-memory heap (including spares) while under VRAM pressure.
+/// System-memory pools (`Upload`, `ReadBack`, `Shared`) stay kept so PC RAM caches are not churned.
+pub(crate) fn release_empty() -> (u64, u64) {
+    let released: Vec<Heap> = {
+        let mut pools = pools();
+        pools[Kind::Card as usize].heaps.iter_mut().filter_map(|h| h.take_if(|heap| heap.empty())).collect()
+    };
+    let n = released.len() as u64;
+    let on_card = n * HEAP;
+    for _ in 0..n { crate::hostmem::heap_of_pieces_gone(crate::hostmem::Place::Card, HEAP); }
+    if n > 0 { COUNT[3].fetch_add(n, Ordering::Relaxed); }
+    drop(released);
+    (n, on_card)
+}
+
+#[cfg(test)]
+mod reclaim_tests {
+    use super::Kind;
+
+    #[test]
+    fn only_card_kind_is_in_card_place_for_pressure_reclaim() {
+        assert_eq!(Kind::Card.place(), crate::hostmem::Place::Card);
+        for pc in [Kind::Upload, Kind::ReadBack, Kind::Shared] {
+            assert_eq!(pc.place(), crate::hostmem::Place::Pc);
+        }
+    }
+}
+
 /// The piece a placed buffer lies in, given back when the host destroys the
 /// buffer: private data of the buffer, a minimal COM object (its first
 /// field the table of `IUnknown`'s three methods). Its bytes are counted in

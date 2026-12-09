@@ -210,10 +210,36 @@ pub fn ask_texture_drop(levels: u32) {
 /// coarsest stays.
 const MOST_TEXTURE_DROP: u32 = 2;
 
+static GOVERNED_DROP: AtomicU64 = AtomicU64::new(0);
+static TEXTURE_DROP_NAMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Applies the player's `texture_detail` setting (`None` leaves it eligible for governor step-down).
+pub fn ask_texture_drop_setting(levels: Option<u32>) {
+    TEXTURE_DROP_NAMED.store(levels.is_some(), Relaxed);
+    ask_texture_drop(levels.unwrap_or(0));
+}
+
+pub(crate) fn govern_texture_drop(levels: u32) -> bool {
+    let named = TEXTURE_DROP_NAMED.load(Relaxed);
+    let levels = if named { 0 } else { levels.min(MOST_TEXTURE_DROP) };
+    if GOVERNED_DROP.swap(u64::from(levels), Relaxed) != u64::from(levels) {
+        tracing::info!("card memory: pressure governor set streamed textures {levels} levels below the title's choice");
+    }
+    !named
+}
+
+fn effective_drop(asked: u32, governed: u32, named: bool) -> u32 {
+    if named { asked } else { asked.max(governed) }.min(MOST_TEXTURE_DROP)
+}
+
 /// The levels below the title's choice; read at every band the title
 /// chooses.
 pub fn texture_drop() -> u32 {
-    TEXTURE_DROP.load(Relaxed) as u32
+    effective_drop(
+        TEXTURE_DROP.load(Relaxed) as u32,
+        GOVERNED_DROP.load(Relaxed) as u32,
+        TEXTURE_DROP_NAMED.load(Relaxed),
+    )
 }
 
 /// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.
@@ -357,4 +383,23 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MOST_TEXTURE_DROP, effective_drop};
+
+    #[test]
+    fn governed_texture_detail_respects_bounds_and_user_override() {
+        assert_eq!(MOST_TEXTURE_DROP, crate::pressure::MOST_DROP);
+        for asked in 0..=4 {
+            for governed in 0..=4 {
+                assert_eq!(effective_drop(asked, governed, true), asked.min(MOST_TEXTURE_DROP));
+                assert_eq!(effective_drop(asked, governed, false), asked.max(governed).min(MOST_TEXTURE_DROP));
+            }
+            if asked <= MOST_TEXTURE_DROP {
+                assert_eq!(effective_drop(asked, 0, false), asked);
+            }
+        }
+    }
 }

@@ -456,6 +456,8 @@ pub(crate) struct Hosted {
     /// it: the shader-read state ([`SHADER_READ`]); with a copy source too
     /// for a loaded handle's texture ([`Hosted::for_loaded`]).
     rest: D3D12_RESOURCE_STATES,
+    /// Heap heat slot (`crate::texheap::touch`); `NO_SLOT` when untracked or governor off.
+    heat: std::sync::atomic::AtomicU32,
     /// Diagnostics: the first title level from which every level's bytes
     /// were there at its last read that went into a copy
     /// (`crate::texlevels::NEVER_READ`, `NONE_THERE`), for `crate::texlevels`.
@@ -520,6 +522,7 @@ impl Hosted {
             left: AtomicBool::new(false),
             entries: Default::default(),
             rest: SHADER_READ,
+            heat: std::sync::atomic::AtomicU32::new(crate::texheap::NO_SLOT),
             #[cfg(feature = "diagnostics")]
             present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
         })
@@ -576,10 +579,12 @@ impl Hosted {
             .get_or_init(|| {
                 let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
                 let host = crate::host::host()?;
+                crate::texheap::placing();
                 let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
                     NOT_MADE.fetch_add(1, Relaxed);
                     return None;
                 };
+                self.heat.store(crate::texheap::placed_slot(), Relaxed);
                 // SAFETY: plain queries on a live resource and device.
                 let (made, bytes) = unsafe {
                     let made = texture.GetDesc();
@@ -650,6 +655,12 @@ impl Hosted {
     pub(crate) fn set_sent(&self, number: u64) {
         let _ = self.sent.compare_exchange(0, number, Relaxed, Relaxed);
         self.ready.store(true, Relaxed);
+        self.touch();
+    }
+
+    #[inline]
+    pub(crate) fn touch(&self) {
+        crate::texheap::touch(self.heat.load(Relaxed));
     }
 
     /// Whether every list that runs after a write of a slot now is ordered
@@ -1588,6 +1599,9 @@ impl Found {
     pub(crate) fn take(self) -> Result<(Arc<Hosted>, [u32; 10]), Miss> {
         if self.clamped {
             add(CLAMPED, 1);
+        }
+        if let Ok((hosted, _)) = &self.texture {
+            hosted.touch();
         }
         if let Some(count) = self.miss {
             add(count, 1);
